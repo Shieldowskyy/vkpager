@@ -1,6 +1,6 @@
 [package]
 name = "vkpager-testapp"
-description = "Vulkan VRAM stress and frame-time benchmark"
+description = "VRAM stress and frame-time benchmark (deterministic simulation; GPU mode planned)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

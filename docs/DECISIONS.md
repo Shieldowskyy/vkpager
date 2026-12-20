@@ -20,3 +20,8 @@ Format: date, decision, alternatives considered, reason.
 ## 2026-12-20: Device dispatch resolved via the device link
 - Decision: device function pointers come from the `next_get_device_proc_addr` in the loader's device link, not from the instance-level `vkGetDeviceProcAddr`.
 - Reason: the instance-level lookup returned null from inside the layer chain and crashed `ash::Device::load` (found with vkcube).
+
+## 2026-12-20: testapp is a simulation first
+- Decision: M2 testapp is a deterministic CPU simulation with JSON output; no Vulkan allocation.
+- Alternatives: real VRAM exhaustion test.
+- Reason: maintainer's desktop shares the GPU and could crash. A capped real-GPU mode comes later.

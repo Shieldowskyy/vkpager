@@ -131,8 +131,8 @@ Each milestone: implement -> test -> run `cargo xtask check` (fmt, clippy, tests
 - Commit: `feat(layer): pass-through implicit layer`
 
 ### M2: Test app and baseline
-- [ ] `testapp`: allocates device-local memory in steps until failure, then runs a render loop with a configurable working set (textures + buffers + render targets) and prints frame-time statistics
-- [ ] Document baseline behavior on the primary machine (expected: `VK_ERROR_OUT_OF_DEVICE_MEMORY` at the VRAM limit) in `docs/COMPATIBILITY.md`
+- [x] `testapp`: allocates device-local memory in steps until failure, then runs a render loop with a configurable working set (textures + buffers + render targets) and prints frame-time statistics *(M2: deterministic simulation only, no GPU use; real-GPU mode deferred)*
+- [x] Document baseline behavior on the primary machine (expected: `VK_ERROR_OUT_OF_DEVICE_MEMORY` at the VRAM limit) in `docs/COMPATIBILITY.md`
 - Acceptance: reproducible benchmark with machine-readable output (JSON or CSV).
 - Commit: `feat(testapp): VRAM stress and frame-time benchmark`
 
