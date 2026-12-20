@@ -11,3 +11,12 @@ Format: date, decision, alternatives considered, reason.
 - Name stays `vkpager`. Minimum Vulkan instance version 1.1 with extension fallbacks.
 - v0.1 statistics are log-based only (no on-screen overlay).
 - Post-Linux targets: Windows x86_64 first, then Android arm64.
+
+## 2026-12-20: Layer is opt-in via VKPAGER_ENABLE=1 until tiering works
+- Decision: manifest sets `enable_environment` VKPAGER_ENABLE=1 (and `disable_environment` VKPAGER_DISABLE=1).
+- Alternatives: enabled by default.
+- Reason: a half-finished layer must not affect every Vulkan app on the system. Revisit at M10.
+
+## 2026-12-20: Device dispatch resolved via the device link
+- Decision: device function pointers come from the `next_get_device_proc_addr` in the loader's device link, not from the instance-level `vkGetDeviceProcAddr`.
+- Reason: the instance-level lookup returned null from inside the layer chain and crashed `ash::Device::load` (found with vkcube).

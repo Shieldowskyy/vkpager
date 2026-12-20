@@ -124,9 +124,9 @@ Each milestone: implement -> test -> run `cargo xtask check` (fmt, clippy, tests
 - Commit: `chore: bootstrap workspace, tooling and CI`
 
 ### M1: Pass-through layer
-- [ ] Implicit layer manifest (`enable_environment` / `disable_environment`) and loader negotiation
-- [ ] Instance and device dispatch tables built from next-layer pointers; hooks only for `vkCreateInstance`, `vkCreateDevice`, destroy functions and proc-addr lookup
-- [ ] `catch_unwind` on every FFI entry point; structured logging via `VKPAGER_LOG`
+- [x] Implicit layer manifest (`enable_environment` / `disable_environment`) and loader negotiation
+- [x] Instance and device dispatch tables built from next-layer pointers; hooks only for `vkCreateInstance`, `vkCreateDevice`, destroy functions and proc-addr lookup
+- [x] `catch_unwind` on every FFI entry point; structured logging via `VKPAGER_LOG`
 - Acceptance: `vulkaninfo` lists the layer; `vkcube` and the test app behave identically with the layer on and off; no new validation errors.
 - Commit: `feat(layer): pass-through implicit layer`
 
