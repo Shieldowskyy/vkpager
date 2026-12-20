@@ -145,10 +145,10 @@ Each milestone: implement -> test -> run `cargo xtask check` (fmt, clippy, tests
 - Commit: `feat(core): page pools, page table and eviction policy`
 
 ### M4: Allocation interception (stage 1, no migration)
-- [ ] Hook `vkGetPhysicalDeviceMemoryProperties(2)`; enable and read `VK_EXT_memory_budget` when available
-- [ ] Hook `vkAllocateMemory` / `vkFreeMemory` / `vkMapMemory` / `vkUnmapMemory` / flush and invalidate; arena sub-allocator over the two pools; handle translation for every API that takes `VkDeviceMemory` (including `pNext` structures)
-- [ ] Hook buffer/image memory-requirements queries so `memoryTypeBits` allows the fallback type; placement rules by usage class
-- [ ] Pass through dedicated, external, imported/exported and protected allocations unchanged
+- [x] Hook `vkGetPhysicalDeviceMemoryProperties(2)`; enable and read `VK_EXT_memory_budget` when available
+- [x] Hook `vkAllocateMemory` / `vkFreeMemory` / `vkMapMemory` / `vkUnmapMemory` / flush and invalidate; arena sub-allocator over the two pools; handle translation for every API that takes `VkDeviceMemory` (including `pNext` structures) *(no arena/handle translation: see DECISIONS.md)*
+- [x] Hook buffer/image memory-requirements queries so `memoryTypeBits` allows the fallback type; placement rules by usage class *(observed, not edited: see DECISIONS.md)*
+- [x] Pass through dedicated, external, imported/exported and protected allocations unchanged
 - Acceptance: `testapp` with a working set larger than VRAM no longer fails; `vkcube` and a few real Vulkan apps work; validation clean.
 - Commit: `feat(layer): arena allocator with host-memory fallback`
 

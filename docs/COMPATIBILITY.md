@@ -24,3 +24,20 @@ cargo run -p vkpager-testapp -- --mode tier
 
 The cost model uses round, unmeasured numbers (VRAM 300 GiB/s, PCIe 12 GiB/s); only the
 relative behavior is meaningful. Output is one JSON object (see `--help` text on error).
+
+## Allocation spilling on the primary machine (M4, measured)
+
+RTX 3060 Ti, proprietary driver. Test: `vkpager-testapp gpu-probe` (hard-capped
+at 1 GiB) with `VKPAGER_MODE=tier VKPAGER_VRAM_FRACTION=0.01`, which makes the
+layer's VRAM limit tiny so spilling is exercised without exhausting VRAM.
+
+- Without the layer, 4 x 16 MiB device-local chunks allocate and fill normally.
+- With the layer, 16 x 16 MiB chunks all succeed; 12 are redirected to pinned
+  host memory, the GPU fills them successfully, and accounting returns to zero
+  on free. Validation layer (stacked below ours): no errors.
+- **Finding:** buffers accept the host fallback type, but optimal-tiling images
+  (e.g. vkcube's swapchain-related images) report a `memoryTypeBits` without it.
+  The layer detects this per device and then spills only after a real
+  `VK_ERROR_OUT_OF_DEVICE_MEMORY`, never pre-emptively. Moving images out of VRAM
+  therefore needs sparse binding (M6).
+- `vkcube` in `tier` mode, default and tiny limits: runs normally, no validation errors.

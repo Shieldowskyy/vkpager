@@ -74,6 +74,7 @@ unsafe fn try_create(
             InstanceData {
                 instance,
                 next_get_instance_proc_addr: next_gipa,
+                api_version: requested_api_version(info),
             },
         );
     }
@@ -99,4 +100,15 @@ pub unsafe extern "system" fn destroy_instance(
             log::info!("instance destroyed");
         }
     });
+}
+
+/// The application's requested API version; 1.0 if it gave none.
+unsafe fn requested_api_version(info: *const vk::InstanceCreateInfo<'_>) -> u32 {
+    // SAFETY: `info` is valid; the application info pointer is null or valid.
+    unsafe {
+        (*info)
+            .p_application_info
+            .as_ref()
+            .map_or(vk::API_VERSION_1_0, |a| a.api_version)
+    }
 }

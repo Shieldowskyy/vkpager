@@ -14,3 +14,4 @@ ash = { version = "0.38", default-features = false, features = ["std"] }
 log = "0.4"
 parking_lot = "0.12"
 thiserror = "2"
+vkpager-core = { path = "../core" }

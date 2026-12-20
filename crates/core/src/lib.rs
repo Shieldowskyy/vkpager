@@ -10,12 +10,14 @@
 // every fallible method; the error enum documents the failure modes.
 #![allow(clippy::missing_errors_doc)]
 
+mod budget;
 mod clock;
 mod error;
 mod pool;
 mod table;
 mod tiering;
 
+pub use budget::Budget;
 pub use clock::{Clock, ManualClock};
 pub use error::Error;
 pub use pool::{PageLoc, PagePool, PoolId};

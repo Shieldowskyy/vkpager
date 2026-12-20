@@ -68,11 +68,15 @@ unsafe fn try_create(
             next_gdpa(handle, name.as_ptr()).map_or(std::ptr::null(), |f| f as *const _)
         });
         let device_key = ffi::dispatch_key(vk::Handle::as_raw(handle) as usize);
+        let tier = crate::memory::build_tier(&instance, physical_device);
+        let next = crate::memory::resolve_next(next_gdpa, handle);
         registry::insert_device(
             device_key,
             DeviceData {
                 fp,
                 next_get_device_proc_addr: next_gdpa,
+                tier,
+                next,
             },
         );
     }
@@ -93,6 +97,12 @@ pub unsafe extern "system" fn destroy_device(
         // SAFETY: `device` is a valid dispatchable handle.
         let key = unsafe { ffi::dispatch_key(vk::Handle::as_raw(device) as usize) };
         if let Some(data) = registry::remove_device(key) {
+            if let Some(tier) = &data.tier {
+                let (vram, host, live) = tier.usage();
+                log::info!(
+                    "device destroyed with {live} live allocations ({vram} B vram, {host} B host)"
+                );
+            }
             // SAFETY: forwarding to the next layer's destroy function.
             unsafe { (data.fp.destroy_device)(device, allocator) };
             log::info!("device destroyed");

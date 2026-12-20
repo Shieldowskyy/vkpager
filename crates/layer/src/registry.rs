@@ -10,10 +10,25 @@ use parking_lot::RwLock;
 pub struct InstanceData {
     pub instance: ash::Instance,
     pub next_get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
+    /// API version the application requested (1.0 when unspecified).
+    pub api_version: u32,
+}
+
+/// Optional next-layer entry points (resolved by name; may be absent).
+#[derive(Default)]
+pub struct NextFns {
+    pub buffer_requirements2: Option<vk::PFN_vkGetBufferMemoryRequirements2>,
+    pub buffer_requirements2_khr: Option<vk::PFN_vkGetBufferMemoryRequirements2>,
+    pub image_requirements2: Option<vk::PFN_vkGetImageMemoryRequirements2>,
+    pub image_requirements2_khr: Option<vk::PFN_vkGetImageMemoryRequirements2>,
 }
 
 /// Per-device dispatch data.
 pub struct DeviceData {
+    /// Tiering state; `None` means pure pass-through for this device.
+    pub tier: Option<crate::tier::Tier>,
+    /// Entry points of the next layer that our hooks forward to.
+    pub next: NextFns,
     pub fp: ash::DeviceFnV1_0,
     pub next_get_device_proc_addr: vk::PFN_vkGetDeviceProcAddr,
 }

@@ -34,3 +34,17 @@ Format: date, decision, alternatives considered, reason.
 ## 2026-12-20: Core only decides, the layer executes
 - Decision: `Tiering` does bookkeeping and returns `Move`s; it never copies data. A move is "from stays valid until the copy completes" by convention of the caller.
 - Reason: keeps core free of Vulkan and unsafe, and makes it deterministic to test.
+
+## 2026-12-20: M4 redirects whole allocations; no arena sub-allocator yet
+- Decision: the layer returns the driver's own `VkDeviceMemory` handles. Device-local allocations over the VRAM budget (or failing with out-of-memory) are re-issued with a host-visible+coherent memory type. Accounting uses `core::Budget`.
+- Alternatives: arena sub-allocator over page pools with fake handles (ROADMAP M4 text).
+- Reason: no handle translation means no risk of missing a `VkDeviceMemory` entry point (map, bind, export, ...), which is the main hazard to real applications. Arenas are only needed once pages migrate (M6), so they move there.
+
+## 2026-12-20: Never advertise a memory type the driver did not
+- Decision: requirement queries are observed, not edited. If a resource's `memoryTypeBits` lacks the fallback type, pre-emptive spilling is disabled for the device; spilling after a real OOM remains.
+- Alternatives: OR the fallback bit into every mask (ROADMAP M4 text).
+- Reason: lying to the application is not spec-conformant; for optimal images on NVIDIA it would bind images to unsupported memory. Fail open takes priority.
+
+## 2026-12-20: Only plain allocations are redirected
+- Dedicated, exported/imported, device-address and unknown `pNext` structures pass through (still counted against the VRAM budget).
+- `VK_EXT_memory_budget` is read only when the device supports it and the app requested Vulkan 1.1+; vkGetPhysicalDeviceMemoryProperties(2) are not modified.

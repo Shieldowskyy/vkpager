@@ -1,0 +1,352 @@
+//! Memory hooks: `vkAllocateMemory`, `vkFreeMemory` and requirement queries.
+//!
+//! Handles returned to the application are the driver's own `VkDeviceMemory`
+//! handles (no sub-allocation yet), so no handle translation is needed.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use ash::vk;
+
+use crate::ffi;
+use crate::guard::{guard, guard_opt};
+use crate::registry::{self, DeviceData, InstanceData, NextFns};
+use crate::tier::{Admission, Pool, Tier};
+use crate::{config, platform};
+
+const MEMORY_PRIORITY_ALLOCATE_INFO_EXT: vk::StructureType =
+    vk::StructureType::from_raw(1_000_238_001);
+
+/// Builds the tiering state for a new device, or `None` to pass through.
+pub fn build_tier(instance: &InstanceData, physical_device: vk::PhysicalDevice) -> Option<Tier> {
+    let cfg = config::get();
+    if !cfg.mode.uses_tiering() {
+        return None;
+    }
+    // SAFETY: `physical_device` was just used to create a device.
+    let props = unsafe {
+        instance
+            .instance
+            .get_physical_device_memory_properties(physical_device)
+    };
+    let budgets = heap_budgets(instance, physical_device);
+    let tier = Tier::plan(cfg, &props, &budgets, platform::total_ram_bytes());
+    match &tier {
+        Some(t) => log::info!(
+            "tier mode active; spilling to host memory type {}",
+            t.fallback_type()
+        ),
+        None => log::info!("tier mode requested but not applicable; passing through"),
+    }
+    tier
+}
+
+/// Reads `VK_EXT_memory_budget` heap budgets; empty when unavailable.
+fn heap_budgets(instance: &InstanceData, pd: vk::PhysicalDevice) -> Vec<u64> {
+    let major = vk::api_version_major(instance.api_version);
+    let minor = vk::api_version_minor(instance.api_version);
+    if major < 1 || (major == 1 && minor < 1) {
+        return Vec::new();
+    }
+    // SAFETY: valid instance and physical device.
+    let supported = unsafe { instance.instance.enumerate_device_extension_properties(pd) }
+        .is_ok_and(|exts| {
+            exts.iter().any(|e| {
+                e.extension_name_as_c_str()
+                    .is_ok_and(|n| n == ash::ext::memory_budget::NAME)
+            })
+        });
+    if !supported {
+        return Vec::new();
+    }
+    // SAFETY: querying an instance function by name through the next layer.
+    let f = unsafe {
+        (instance.next_get_instance_proc_addr)(
+            instance.instance.handle(),
+            c"vkGetPhysicalDeviceMemoryProperties2".as_ptr(),
+        )
+    };
+    // SAFETY: a non-null result has the documented signature.
+    let f: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2> = unsafe { std::mem::transmute(f) };
+    let Some(f) = f else { return Vec::new() };
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: the extension is supported and the structure chain is valid.
+    unsafe { f(pd, &mut props2) };
+    budget.heap_budget.to_vec()
+}
+
+/// Reinterprets a loader function pointer as the concrete signature `T`.
+///
+/// # Safety
+/// `T` must be the function pointer type matching the name `f` was looked up by.
+unsafe fn cast_fn<T: Copy>(f: vk::PFN_vkVoidFunction) -> Option<T> {
+    debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&f));
+    // SAFETY: guaranteed by the caller; both are plain function pointers.
+    f.map(|f| unsafe { std::mem::transmute_copy::<unsafe extern "system" fn(), T>(&f) })
+}
+
+/// Looks up optional next-layer entry points by name.
+pub fn resolve_next(gdpa: vk::PFN_vkGetDeviceProcAddr, device: vk::Device) -> NextFns {
+    // SAFETY: each name is paired with its own signature below.
+    let get = |name: &std::ffi::CStr| unsafe { gdpa(device, name.as_ptr()) };
+    unsafe {
+        NextFns {
+            buffer_requirements2: cast_fn(get(c"vkGetBufferMemoryRequirements2")),
+            buffer_requirements2_khr: cast_fn(get(c"vkGetBufferMemoryRequirements2KHR")),
+            image_requirements2: cast_fn(get(c"vkGetImageMemoryRequirements2")),
+            image_requirements2_khr: cast_fn(get(c"vkGetImageMemoryRequirements2KHR")),
+        }
+    }
+}
+
+/// Returns our hook for a device-level function, if it should be hooked.
+pub fn device_hook(name: &[u8], data: &DeviceData) -> vk::PFN_vkVoidFunction {
+    data.tier.as_ref()?;
+    match name {
+        b"vkAllocateMemory" => void_fn!(allocate_memory),
+        b"vkFreeMemory" => void_fn!(free_memory),
+        b"vkGetBufferMemoryRequirements" => void_fn!(get_buffer_memory_requirements),
+        b"vkGetImageMemoryRequirements" => void_fn!(get_image_memory_requirements),
+        b"vkGetBufferMemoryRequirements2" if data.next.buffer_requirements2.is_some() => {
+            void_fn!(get_buffer_memory_requirements2)
+        }
+        b"vkGetBufferMemoryRequirements2KHR" if data.next.buffer_requirements2_khr.is_some() => {
+            void_fn!(get_buffer_memory_requirements2_khr)
+        }
+        b"vkGetImageMemoryRequirements2" if data.next.image_requirements2.is_some() => {
+            void_fn!(get_image_memory_requirements2)
+        }
+        b"vkGetImageMemoryRequirements2KHR" if data.next.image_requirements2_khr.is_some() => {
+            void_fn!(get_image_memory_requirements2_khr)
+        }
+        _ => None,
+    }
+}
+
+fn device_data(device: vk::Device) -> Option<Arc<DeviceData>> {
+    // SAFETY: `device` is a valid dispatchable handle given by the loader.
+    let key = unsafe { ffi::dispatch_key(vk::Handle::as_raw(device) as usize) };
+    registry::device(key)
+}
+
+/// Only plain allocations may be redirected. Dedicated, exported, imported,
+/// device-address and any unknown structure keep their requested memory type.
+unsafe fn chain_is_redirectable(mut next: *const c_void) -> bool {
+    while !next.is_null() {
+        let base = next.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: every structure in a valid pNext chain starts with sType/pNext.
+        let (s_type, following) = unsafe { ((*base).s_type, (*base).p_next) };
+        if s_type != MEMORY_PRIORITY_ALLOCATE_INFO_EXT {
+            return false;
+        }
+        next = following.cast();
+    }
+    true
+}
+
+type Forward<'a> = &'a dyn Fn(*const vk::MemoryAllocateInfo<'_>) -> vk::Result;
+
+/// Hook for `vkAllocateMemory`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn allocate_memory(
+    device: vk::Device,
+    info: *const vk::MemoryAllocateInfo<'_>,
+    allocator: *const vk::AllocationCallbacks<'_>,
+    out: *mut vk::DeviceMemory,
+) -> vk::Result {
+    let Some(data) = device_data(device) else {
+        return vk::Result::ERROR_UNKNOWN;
+    };
+    let forward = |i: *const vk::MemoryAllocateInfo<'_>| {
+        // SAFETY: forwarding application arguments (or a copy of them) unchanged.
+        unsafe { (data.fp.allocate_memory)(device, i, allocator, out) }
+    };
+    let Some(tier) = data.tier.as_ref() else {
+        return forward(info);
+    };
+    // SAFETY: `info` is valid for the call.
+    guard_opt(|| unsafe { tiered_allocate(tier, &*info, &forward, out) })
+        .unwrap_or_else(|| forward(info))
+}
+
+unsafe fn tiered_allocate(
+    tier: &Tier,
+    info: &vk::MemoryAllocateInfo<'_>,
+    forward: Forward<'_>,
+    out: *mut vk::DeviceMemory,
+) -> vk::Result {
+    let (size, memory_type) = (info.allocation_size, info.memory_type_index);
+    // SAFETY: the chain belongs to a valid allocate info.
+    let redirectable = unsafe { chain_is_redirectable(info.p_next) };
+    match tier.admit(memory_type, size, redirectable) {
+        Admission::Untracked => forward(info),
+        Admission::Vram(heap) => {
+            let result = forward(info);
+            if result == vk::Result::SUCCESS {
+                // SAFETY: success means `*out` holds the new handle.
+                tier.commit(vk::Handle::as_raw(unsafe { *out }), size, Pool::Vram(heap));
+                return result;
+            }
+            tier.release_vram(heap, size);
+            // Spilling after a real failure can only help: the app would fail anyway.
+            if result == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                && redirectable
+                && unsafe { spill(tier, info, forward, out) }
+            {
+                return vk::Result::SUCCESS;
+            }
+            result
+        }
+        Admission::Spill(heap) => {
+            // SAFETY: as above.
+            if unsafe { spill(tier, info, forward, out) } {
+                return vk::Result::SUCCESS;
+            }
+            // Host pool exhausted or refused: behave exactly as without the layer.
+            tier.force_vram(heap, size);
+            let result = forward(info);
+            if result == vk::Result::SUCCESS {
+                // SAFETY: success means `*out` holds the new handle.
+                tier.commit(vk::Handle::as_raw(unsafe { *out }), size, Pool::Vram(heap));
+            } else {
+                tier.release_vram(heap, size);
+            }
+            result
+        }
+    }
+}
+
+/// Retries an allocation on the host fallback type. True on success.
+unsafe fn spill(
+    tier: &Tier,
+    info: &vk::MemoryAllocateInfo<'_>,
+    forward: Forward<'_>,
+    out: *mut vk::DeviceMemory,
+) -> bool {
+    let size = info.allocation_size;
+    if !tier.host_reserve(size) {
+        return false;
+    }
+    let mut copy = *info;
+    copy.memory_type_index = tier.fallback_type();
+    if forward(&copy) == vk::Result::SUCCESS {
+        // SAFETY: success means `*out` holds the new handle.
+        tier.commit(vk::Handle::as_raw(unsafe { *out }), size, Pool::Host);
+        log::info!("spilled {} MiB to host memory", size >> 20);
+        true
+    } else {
+        tier.host_release(size);
+        false
+    }
+}
+
+/// Hook for `vkFreeMemory`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn free_memory(
+    device: vk::Device,
+    memory: vk::DeviceMemory,
+    allocator: *const vk::AllocationCallbacks<'_>,
+) {
+    let Some(data) = device_data(device) else {
+        return;
+    };
+    if let Some(tier) = &data.tier {
+        guard((), || tier.release_handle(vk::Handle::as_raw(memory)));
+    }
+    // SAFETY: forwarding application arguments unchanged.
+    unsafe { (data.fp.free_memory)(device, memory, allocator) };
+}
+
+fn observe(data: &DeviceData, memory_type_bits: u32) {
+    if let Some(tier) = &data.tier {
+        guard((), || tier.observe_requirements(memory_type_bits));
+    }
+}
+
+/// Hook for `vkGetBufferMemoryRequirements`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn get_buffer_memory_requirements(
+    device: vk::Device,
+    buffer: vk::Buffer,
+    out: *mut vk::MemoryRequirements,
+) {
+    let Some(data) = device_data(device) else {
+        return;
+    };
+    // SAFETY: forwarding unchanged; `out` is valid after the call.
+    unsafe {
+        (data.fp.get_buffer_memory_requirements)(device, buffer, out);
+        observe(&data, (*out).memory_type_bits);
+    }
+}
+
+/// Hook for `vkGetImageMemoryRequirements`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn get_image_memory_requirements(
+    device: vk::Device,
+    image: vk::Image,
+    out: *mut vk::MemoryRequirements,
+) {
+    let Some(data) = device_data(device) else {
+        return;
+    };
+    // SAFETY: as above.
+    unsafe {
+        (data.fp.get_image_memory_requirements)(device, image, out);
+        observe(&data, (*out).memory_type_bits);
+    }
+}
+
+macro_rules! requirements2_hook {
+    ($name:ident, $field:ident, $info:ty) => {
+        /// Hook for a `vkGet*MemoryRequirements2` variant.
+        ///
+        /// # Safety
+        /// Called by the loader with valid Vulkan arguments.
+        pub unsafe extern "system" fn $name(
+            device: vk::Device,
+            info: *const $info,
+            out: *mut vk::MemoryRequirements2<'_>,
+        ) {
+            let Some(data) = device_data(device) else {
+                return;
+            };
+            let Some(next) = data.next.$field else { return };
+            // SAFETY: forwarding unchanged; `out` is valid after the call.
+            unsafe {
+                next(device, info, out);
+                observe(&data, (*out).memory_requirements.memory_type_bits);
+            }
+        }
+    };
+}
+
+requirements2_hook!(
+    get_buffer_memory_requirements2,
+    buffer_requirements2,
+    vk::BufferMemoryRequirementsInfo2<'_>
+);
+requirements2_hook!(
+    get_buffer_memory_requirements2_khr,
+    buffer_requirements2_khr,
+    vk::BufferMemoryRequirementsInfo2<'_>
+);
+requirements2_hook!(
+    get_image_memory_requirements2,
+    image_requirements2,
+    vk::ImageMemoryRequirementsInfo2<'_>
+);
+requirements2_hook!(
+    get_image_memory_requirements2_khr,
+    image_requirements2_khr,
+    vk::ImageMemoryRequirementsInfo2<'_>
+);

@@ -12,16 +12,6 @@ use crate::{device, instance, registry};
 /// Highest loader/layer interface version we implement.
 const INTERFACE_VERSION: u32 = 2;
 
-macro_rules! void_fn {
-    ($f:expr) => {
-        // SAFETY: function pointers are all the same size; the loader casts
-        // the result back to the real signature of the named function.
-        Some(unsafe {
-            std::mem::transmute::<*const (), unsafe extern "system" fn()>($f as *const ())
-        })
-    };
-}
-
 fn hooked(name: &CStr) -> vk::PFN_vkVoidFunction {
     match name.to_bytes() {
         b"vkGetInstanceProcAddr" => void_fn!(vkGetInstanceProcAddr),
@@ -113,6 +103,9 @@ pub unsafe extern "system" fn vkGetDeviceProcAddr(
         // SAFETY: `device` is a valid dispatchable handle.
         let key = unsafe { ffi::dispatch_key(vk::Handle::as_raw(device) as usize) };
         let data = registry::device(key)?;
+        if let Some(f) = crate::memory::device_hook(cname.to_bytes(), &data) {
+            return Some(f);
+        }
         // SAFETY: forwarding to the next layer.
         unsafe { (data.next_get_device_proc_addr)(device, name) }
     })
