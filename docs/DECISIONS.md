@@ -25,3 +25,12 @@ Format: date, decision, alternatives considered, reason.
 - Decision: M2 testapp is a deterministic CPU simulation with JSON output; no Vulkan allocation.
 - Alternatives: real VRAM exhaustion test.
 - Reason: maintainer's desktop shares the GPU and could crash. A capped real-GPU mode comes later.
+
+## 2026-12-20: Eviction policy is LRU by submit serial (not CLOCK)
+- Decision: victims ordered by (class rank, last-use serial, use count in a serial window, larger first); pinned classes (Pinned, RenderTarget) are never evicted; allocations used in the current submit are protected.
+- Alternatives: CLOCK (second chance).
+- Reason: the layer sees exact submit serials, so CLOCK's sampled reference bit adds nothing. Victim scan is O(allocations); acceptable at this granularity, can be indexed later if tracking shows it matters.
+
+## 2026-12-20: Core only decides, the layer executes
+- Decision: `Tiering` does bookkeeping and returns `Move`s; it never copies data. A move is "from stays valid until the copy completes" by convention of the caller.
+- Reason: keeps core free of Vulkan and unsafe, and makes it deterministic to test.

@@ -137,10 +137,10 @@ Each milestone: implement -> test -> run `cargo xtask check` (fmt, clippy, tests
 - Commit: `feat(testapp): VRAM stress and frame-time benchmark`
 
 ### M3: Core crate (no Vulkan)
-- [ ] Page pool (configurable page size, default 64 KiB) for two pools with accounting
-- [ ] Page table: virtual allocation -> pages -> (pool, offset); split/merge, free, defragmentation hooks
-- [ ] Policy: resource classes (pinned / render target / texture / geometry buffer / staging), recency by submit serial, use-count window, size as a victim-selection weight; CLOCK or LRU variant chosen and justified in `docs/DECISIONS.md`
-- [ ] Deterministic simulation tests and property tests; micro-benchmarks
+- [x] Page pool (configurable page size, default 64 KiB) for two pools with accounting
+- [x] Page table: virtual allocation -> pages -> (pool, offset); split/merge, free, defragmentation hooks
+- [x] Policy: resource classes (pinned / render target / texture / geometry buffer / staging), recency by submit serial, use-count window, size as a victim-selection weight; CLOCK or LRU variant chosen and justified in `docs/DECISIONS.md`
+- [x] Deterministic simulation tests and property tests; micro-benchmarks
 - Acceptance: simulated workload with working set 1.5x the VRAM pool evicts and promotes consistently, never exceeds pool limits, never loses a page.
 - Commit: `feat(core): page pools, page table and eviction policy`
 
