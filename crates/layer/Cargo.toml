@@ -1,0 +1,13 @@
+[package]
+name = "vkpager-layer"
+description = "Implicit Vulkan layer (cdylib) for VRAM/RAM tiering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vkpager-core = { path = "../core" }

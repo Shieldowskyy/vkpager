@@ -1,0 +1,9 @@
+[package]
+name = "vkpager-core"
+description = "Pure-Rust page pools, page table and eviction policy (no Vulkan, no unsafe)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
