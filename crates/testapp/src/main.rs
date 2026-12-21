@@ -4,6 +4,7 @@
 //! `gpu-probe` is a small, hard-capped real allocation probe.
 
 mod bench;
+mod compat;
 mod gpu;
 mod sim;
 mod soak;
@@ -180,6 +181,22 @@ fn gpu_soak(args: &[String]) -> std::process::ExitCode {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("gpu-compat") {
+        return match compat::run() {
+            Ok(json) => {
+                println!("{json}");
+                if json.contains("\"verified_ok\":true") {
+                    std::process::ExitCode::SUCCESS
+                } else {
+                    std::process::ExitCode::FAILURE
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if args.first().map(String::as_str) == Some("gpu-probe") {
         return gpu_probe(&args[1..]);
     }

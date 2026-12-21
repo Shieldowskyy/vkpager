@@ -111,6 +111,9 @@ pub struct SparseEngine {
     pub sparse_buffers: bool,
     pub sparse_images: bool,
     pub sparse_min_bytes: u64,
+    /// When true, `VK_EXT_descriptor_buffer` is enabled so GPU submit waits
+    /// and busy serials conservatively cover all live sparse resources.
+    pub has_descriptor_buffer: bool,
     pub app_queues: AppQueueCounts,
     pub fns: Option<SparseFns>,
     pub migrator: Migrator,
@@ -209,6 +212,7 @@ impl SparseEngine {
             sparse_buffers,
             sparse_images,
             sparse_min_bytes: cfg.sparse_min_kb.saturating_mul(1024),
+            has_descriptor_buffer: caps.has_descriptor_buffer,
             app_queues,
             fns,
             migrator,
@@ -368,25 +372,21 @@ impl SparseEngine {
         Some(vk::Result::SUCCESS)
     }
 
-    /// Attempts to create an eligible 2D image with `SPARSE_BINDING | SPARSE_RESIDENCY`.
-    /// Returns `Some(vk::Result)` if handled; `None` means forward unmodified.
-    ///
-    /// # Safety
-    /// Called by the `vkCreateImage` hook with valid arguments.
-    pub unsafe fn create_image(
+    /// Returns whether `info` describes a buffer that `create_buffer` will turn sparse.
+    #[must_use]
+    pub fn will_be_sparse_buffer(&self, info: &vk::BufferCreateInfo<'_>) -> bool {
+        self.sparse_buffers
+            && !self.watchdog.is_tripped()
+            && is_buffer_eligible(info, self.sparse_min_bytes)
+    }
+
+    /// Runs physical-device sparse format pre-flight checks for a 2D image.
+    /// Returns `Some((sparse_flags, sparse_usage))` if supported.
+    fn image_sparse_format_supported(
         &self,
-        device: vk::Device,
-        fp: &ash::DeviceFnV1_0,
-        info: *const vk::ImageCreateInfo<'_>,
-        alloc: *const vk::AllocationCallbacks<'_>,
-        out: *mut vk::Image,
-    ) -> Option<vk::Result> {
-        let fns = self.fns?;
-        if !self.sparse_images || self.watchdog.is_tripped() || info.is_null() {
-            return None;
-        }
-        // SAFETY: `info` is valid for this call.
-        let orig = unsafe { &*info };
+        fns: SparseFns,
+        orig: &vk::ImageCreateInfo<'_>,
+    ) -> Option<(vk::ImageCreateFlags, vk::ImageUsageFlags)> {
         if !is_image_eligible(orig, self.sparse_min_bytes) {
             return None;
         }
@@ -396,7 +396,6 @@ impl SparseEngine {
         let sparse_usage =
             orig.usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
 
-        // Pre-flight check: verify format supports sparse 2D residency and standard color blocks.
         let mut fmt_props = vk::ImageFormatProperties::default();
         // SAFETY: valid physical device and format query.
         let ok = unsafe {
@@ -414,6 +413,7 @@ impl SparseEngine {
             return None;
         }
         let mut sfmt_count = 0u32;
+        // SAFETY: valid physical device and format query.
         unsafe {
             (fns.get_pd_sparse_img_fmt_props)(
                 self.physical_device,
@@ -430,6 +430,7 @@ impl SparseEngine {
             return None;
         }
         let mut sfmt = vk::SparseImageFormatProperties::default();
+        // SAFETY: `sfmt_count == 1` and `sfmt` is valid.
         unsafe {
             (fns.get_pd_sparse_img_fmt_props)(
                 self.physical_device,
@@ -449,6 +450,56 @@ impl SparseEngine {
         {
             return None;
         }
+        Some((sparse_flags, sparse_usage))
+    }
+
+    /// Returns whether `info` describes a 2D image that `create_image` will turn sparse.
+    #[must_use]
+    pub fn will_be_sparse_image(&self, info: &vk::ImageCreateInfo<'_>) -> bool {
+        let Some(fns) = self.fns else {
+            return false;
+        };
+        self.sparse_images
+            && !self.watchdog.is_tripped()
+            && self.image_sparse_format_supported(fns, info).is_some()
+    }
+
+    /// Returns `None` if `memory` is not a virtual handle; otherwise `Some(real_backing)`.
+    #[must_use]
+    pub fn real_backing_of(&self, memory: vk::DeviceMemory) -> Option<Option<vk::DeviceMemory>> {
+        let raw = vk::Handle::as_raw(memory);
+        if !resource::is_vmem(raw) {
+            return None;
+        }
+        Some(
+            self.state
+                .lock()
+                .vmems
+                .get(&raw)
+                .and_then(|vm| vm.real_backing),
+        )
+    }
+
+    /// Attempts to create an eligible 2D image with `SPARSE_BINDING | SPARSE_RESIDENCY`.
+    /// Returns `Some(vk::Result)` if handled; `None` means forward unmodified.
+    ///
+    /// # Safety
+    /// Called by the `vkCreateImage` hook with valid arguments.
+    pub unsafe fn create_image(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        info: *const vk::ImageCreateInfo<'_>,
+        alloc: *const vk::AllocationCallbacks<'_>,
+        out: *mut vk::Image,
+    ) -> Option<vk::Result> {
+        let fns = self.fns?;
+        if !self.sparse_images || self.watchdog.is_tripped() || info.is_null() {
+            return None;
+        }
+        // SAFETY: `info` is valid for this call.
+        let orig = unsafe { &*info };
+        let (sparse_flags, sparse_usage) = self.image_sparse_format_supported(fns, orig)?;
 
         let mut sparse_info = *orig;
         sparse_info.flags = sparse_flags;
@@ -520,7 +571,8 @@ impl SparseEngine {
     }
 
     /// Mints a virtual `VkDeviceMemory` handle for a pure `DEVICE_LOCAL` allocation
-    /// whose `pNext` is empty, priority-only, or dedicated to a sparse resource.
+    /// whose `pNext` is empty, priority-only, allowed `VkMemoryAllocateFlagsInfo`,
+    /// or dedicated to a sparse resource.
     ///
     /// # Safety
     /// `info` and `out` must be valid.
@@ -533,9 +585,10 @@ impl SparseEngine {
         if self.watchdog.is_tripped() || !tier.is_pure_device_local(info.memory_type_index) {
             return false;
         }
-        if !unsafe { self.chain_allows_vmem(info.p_next) } {
+        // SAFETY: `info.p_next` is a valid chain.
+        let Some(alloc_flags) = (unsafe { self.parse_vmem_chain(info.p_next) }) else {
             return false;
-        }
+        };
         let seq = self.vmem_seq.fetch_add(1, Ordering::Relaxed);
         let handle = make_vmem_handle(seq);
         self.state.lock().vmems.insert(
@@ -543,38 +596,124 @@ impl SparseEngine {
             VirtualMem {
                 size: info.allocation_size,
                 memory_type_index: info.memory_type_index,
+                alloc_flags,
                 real_backing: None,
                 bound_allocs: Vec::new(),
             },
         );
+        // SAFETY: `out` is a valid writable output pointer.
         unsafe { *out = handle };
         true
     }
 
-    unsafe fn chain_allows_vmem(&self, mut next: *const std::ffi::c_void) -> bool {
+    unsafe fn parse_vmem_chain(
+        &self,
+        mut next: *const std::ffi::c_void,
+    ) -> Option<vk::MemoryAllocateFlags> {
         const PRIORITY: vk::StructureType = vk::StructureType::from_raw(1_000_238_001);
         const DEDICATED: vk::StructureType = vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO;
+        const FLAGS: vk::StructureType = vk::StructureType::MEMORY_ALLOCATE_FLAGS_INFO;
+        let mut alloc_flags = vk::MemoryAllocateFlags::empty();
         while !next.is_null() {
             let base = next.cast::<vk::BaseInStructure<'_>>();
             // SAFETY: valid pNext chain.
             let (s_type, following) = unsafe { ((*base).s_type, (*base).p_next) };
             match s_type {
                 s if s == PRIORITY => {}
+                s if s == FLAGS => {
+                    // SAFETY: matched sType.
+                    let fi = unsafe { &*next.cast::<vk::MemoryAllocateFlagsInfo<'_>>() };
+                    if fi.device_mask != 0
+                        || !(fi.flags & !vk::MemoryAllocateFlags::DEVICE_ADDRESS).is_empty()
+                    {
+                        return None;
+                    }
+                    alloc_flags |= fi.flags;
+                }
                 s if s == DEDICATED => {
+                    // SAFETY: matched sType.
                     let ded = unsafe { &*next.cast::<vk::MemoryDedicatedAllocateInfo<'_>>() };
                     let b = vk::Handle::as_raw(ded.buffer);
                     let i = vk::Handle::as_raw(ded.image);
                     let ok =
                         (b != 0 && self.is_sparse_buffer(b)) || (i != 0 && self.is_sparse_image(i));
                     if !ok {
-                        return false;
+                        return None;
                     }
                 }
-                _ => return false,
+                _ => return None,
             }
             next = following.cast();
         }
-        true
+        Some(alloc_flags)
+    }
+
+    /// Materializes real driver backing for a non-sparse buffer bound to `vmem`,
+    /// returning `Ok(real)` so callers can preserve `BindBufferMemoryInfo::p_next`.
+    pub fn materialize_for_buffer(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tier: &Tier,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+    ) -> Result<vk::DeviceMemory, vk::Result> {
+        let mut req = vk::MemoryRequirements::default();
+        // SAFETY: `buffer` is valid.
+        unsafe { (fp.get_buffer_memory_requirements)(device, buffer, &mut req) };
+        let allow_host_spill = (req.memory_type_bits & (1 << tier.fallback_type())) != 0;
+        self.materialize_vmem(
+            device,
+            fp,
+            tier,
+            vk::Handle::as_raw(memory),
+            allow_host_spill,
+        )
+    }
+
+    /// Materializes real driver backing for a non-sparse image bound to `vmem`,
+    /// returning `Ok(real)` so callers can preserve `BindImageMemoryInfo::p_next`.
+    pub fn materialize_for_image(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tier: &Tier,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+    ) -> Result<vk::DeviceMemory, vk::Result> {
+        let mut req = vk::MemoryRequirements::default();
+        // SAFETY: `image` is valid.
+        unsafe { (fp.get_image_memory_requirements)(device, image, &mut req) };
+        let allow_host_spill = (req.memory_type_bits & (1 << tier.fallback_type())) != 0;
+        self.materialize_vmem(
+            device,
+            fp,
+            tier,
+            vk::Handle::as_raw(memory),
+            allow_host_spill,
+        )
+    }
+
+    /// Binds a sparse buffer directly; returns `None` for non-sparse buffers.
+    pub fn try_bind_sparse_buffer(
+        &self,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+    ) -> Option<vk::Result> {
+        let buf_raw = vk::Handle::as_raw(buffer);
+        self.is_sparse_buffer(buf_raw)
+            .then(|| self.bind_sparse_resource(true, buf_raw, vk::Handle::as_raw(memory)))
+    }
+
+    /// Binds a sparse image directly; returns `None` for non-sparse images.
+    pub fn try_bind_sparse_image(
+        &self,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+    ) -> Option<vk::Result> {
+        let img_raw = vk::Handle::as_raw(image);
+        self.is_sparse_image(img_raw)
+            .then(|| self.bind_sparse_resource(false, img_raw, vk::Handle::as_raw(memory)))
     }
 
     /// Handles `vkBindBufferMemory` for sparse buffers and/or virtual memory handles.
@@ -588,17 +727,11 @@ impl SparseEngine {
         memory: vk::DeviceMemory,
         offset: vk::DeviceSize,
     ) -> Option<vk::Result> {
-        let buf_raw = vk::Handle::as_raw(buffer);
-        let mem_raw = vk::Handle::as_raw(memory);
-        if self.is_sparse_buffer(buf_raw) {
-            return Some(self.bind_sparse_resource(true, buf_raw, mem_raw));
+        if let Some(res) = self.try_bind_sparse_buffer(buffer, memory) {
+            return Some(res);
         }
-        if resource::is_vmem(mem_raw) {
-            let mut req = vk::MemoryRequirements::default();
-            // SAFETY: `buffer` is valid.
-            unsafe { (fp.get_buffer_memory_requirements)(device, buffer, &mut req) };
-            let allow_host_spill = (req.memory_type_bits & (1 << tier.fallback_type())) != 0;
-            let real = match self.materialize_vmem(device, fp, tier, mem_raw, allow_host_spill) {
+        if resource::is_vmem(vk::Handle::as_raw(memory)) {
+            let real = match self.materialize_for_buffer(device, fp, tier, buffer, memory) {
                 Ok(m) => m,
                 Err(e) => return Some(e),
             };
@@ -619,17 +752,11 @@ impl SparseEngine {
         memory: vk::DeviceMemory,
         offset: vk::DeviceSize,
     ) -> Option<vk::Result> {
-        let img_raw = vk::Handle::as_raw(image);
-        let mem_raw = vk::Handle::as_raw(memory);
-        if self.is_sparse_image(img_raw) {
-            return Some(self.bind_sparse_resource(false, img_raw, mem_raw));
+        if let Some(res) = self.try_bind_sparse_image(image, memory) {
+            return Some(res);
         }
-        if resource::is_vmem(mem_raw) {
-            let mut req = vk::MemoryRequirements::default();
-            // SAFETY: `image` is valid.
-            unsafe { (fp.get_image_memory_requirements)(device, image, &mut req) };
-            let allow_host_spill = (req.memory_type_bits & (1 << tier.fallback_type())) != 0;
-            let real = match self.materialize_vmem(device, fp, tier, mem_raw, allow_host_spill) {
+        if resource::is_vmem(vk::Handle::as_raw(memory)) {
+            let real = match self.materialize_for_image(device, fp, tier, image, memory) {
                 Ok(m) => m,
                 Err(e) => return Some(e),
             };
@@ -864,7 +991,7 @@ impl SparseEngine {
         mem_raw: u64,
         allow_host_spill: bool,
     ) -> Result<vk::DeviceMemory, vk::Result> {
-        let (size, mem_type, prefer_host) = {
+        let (size, mem_type, alloc_flags, prefer_host) = {
             let st = self.state.lock();
             let vm = st.vmems.get(&mem_raw).ok_or(vk::Result::ERROR_UNKNOWN)?;
             if let Some(real) = vm.real_backing {
@@ -876,17 +1003,22 @@ impl SparseEngine {
             let vram_cap_bytes = st.vram_limit_pages.saturating_mul(PAGE_SIZE);
             let prefer_host =
                 allow_host_spill && vram_used_bytes.saturating_add(vm.size) > vram_cap_bytes;
-            (vm.size, vm.memory_type_index, prefer_host)
+            (vm.size, vm.memory_type_index, vm.alloc_flags, prefer_host)
         };
-        let info = vk::MemoryAllocateInfo::default()
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(alloc_flags);
+        let mut info = vk::MemoryAllocateInfo::default()
             .allocation_size(size)
             .memory_type_index(mem_type);
+        if !alloc_flags.is_empty() {
+            info = info.push_next(&mut flags_info);
+        }
         let mut real = vk::DeviceMemory::null();
         let mut pinned_vram = size;
 
         let res = if prefer_host && tier.host_reserve(size) {
             let mut copy = info;
             copy.memory_type_index = tier.fallback_type();
+            // SAFETY: `copy` and `flags_info` (if chained) live for the call.
             let r = unsafe { (fp.allocate_memory)(device, &copy, std::ptr::null(), &mut real) };
             if r == vk::Result::SUCCESS {
                 pinned_vram = 0;
@@ -895,6 +1027,7 @@ impl SparseEngine {
                 r
             } else {
                 tier.host_release(size);
+                // SAFETY: `info` and `flags_info` live for the call.
                 let r2 =
                     unsafe { (fp.allocate_memory)(device, &info, std::ptr::null(), &mut real) };
                 if r2 == vk::Result::SUCCESS {
@@ -903,6 +1036,7 @@ impl SparseEngine {
                 r2
             }
         } else {
+            // SAFETY: `info` and `flags_info` live for the call.
             let r = unsafe { (fp.allocate_memory)(device, &info, std::ptr::null(), &mut real) };
             if r == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
                 && allow_host_spill
@@ -910,6 +1044,7 @@ impl SparseEngine {
             {
                 let mut copy = info;
                 copy.memory_type_index = tier.fallback_type();
+                // SAFETY: `copy` and `flags_info` live for the call.
                 let r2 =
                     unsafe { (fp.allocate_memory)(device, &copy, std::ptr::null(), &mut real) };
                 if r2 == vk::Result::SUCCESS {
@@ -933,15 +1068,33 @@ impl SparseEngine {
         if res != vk::Result::SUCCESS {
             return Err(res);
         }
-        let mut st = self.state.lock();
-        if let Some(vm) = st.vmems.get_mut(&mem_raw) {
-            vm.real_backing = Some(real);
+        let mut duplicate = None;
+        let winning = {
+            let mut st = self.state.lock();
+            if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+                if let Some(existing) = vm.real_backing {
+                    // Concurrent free-threaded bind won the race; discard ours.
+                    duplicate = Some(real);
+                    existing
+                } else {
+                    vm.real_backing = Some(real);
+                    if pinned_vram > 0 {
+                        st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(pinned_vram);
+                        st.recompute_limits();
+                    }
+                    real
+                }
+            } else {
+                duplicate = Some(real);
+                real
+            }
+        };
+        if let Some(dup) = duplicate {
+            tier.release_handle(vk::Handle::as_raw(dup));
+            // SAFETY: `dup` was never exposed to the application.
+            unsafe { (fp.free_memory)(device, dup, std::ptr::null()) };
         }
-        if pinned_vram > 0 {
-            st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(pinned_vram);
-            st.recompute_limits();
-        }
-        Ok(real)
+        Ok(winning)
     }
 
     /// Cleans up sparse state when a buffer or image is destroyed.
@@ -1089,7 +1242,17 @@ impl SparseEngine {
                     touched_set.push(id);
                 }
             }
-            let (_, needed_mig) = g.wait_serials(&touched_set);
+            let (_, needed_mig) = if self.has_descriptor_buffer {
+                let m = g
+                    .sync
+                    .values()
+                    .map(|s| s.ready_mig_serial)
+                    .max()
+                    .unwrap_or(0);
+                (0, m)
+            } else {
+                g.wait_serials(&touched_set)
+            };
             let cur_mig = self.migrator.query_counter(self.migrator.mig_timeline);
 
             g.app_serial += 1;
@@ -1098,8 +1261,14 @@ impl SparseEngine {
                 "wrap_queue_submit: serial={serial}, touched={}, needed_mig={needed_mig}(cur={cur_mig})",
                 touched_set.len()
             );
-            for &id in &touched_set {
-                g.sync.entry(id).or_default().last_submitted_serial = serial;
+            if self.has_descriptor_buffer {
+                for s in g.sync.values_mut() {
+                    s.last_submitted_serial = serial;
+                }
+            } else {
+                for &id in &touched_set {
+                    g.sync.entry(id).or_default().last_submitted_serial = serial;
+                }
             }
 
             let orig = if submits.is_null() || count == 0 {
@@ -1195,7 +1364,17 @@ impl SparseEngine {
                     touched_set.push(id);
                 }
             }
-            let (_, needed_mig) = g.wait_serials(&touched_set);
+            let (_, needed_mig) = if self.has_descriptor_buffer {
+                let m = g
+                    .sync
+                    .values()
+                    .map(|s| s.ready_mig_serial)
+                    .max()
+                    .unwrap_or(0);
+                (0, m)
+            } else {
+                g.wait_serials(&touched_set)
+            };
             let cur_mig = self.migrator.query_counter(self.migrator.mig_timeline);
 
             g.app_serial += 1;
@@ -1204,8 +1383,14 @@ impl SparseEngine {
                 "wrap_queue_submit: serial={serial}, touched={}, needed_mig={needed_mig}(cur={cur_mig})",
                 touched_set.len()
             );
-            for &id in &touched_set {
-                g.sync.entry(id).or_default().last_submitted_serial = serial;
+            if self.has_descriptor_buffer {
+                for s in g.sync.values_mut() {
+                    s.last_submitted_serial = serial;
+                }
+            } else {
+                for &id in &touched_set {
+                    g.sync.entry(id).or_default().last_submitted_serial = serial;
+                }
             }
 
             let orig = if submits.is_null() || count == 0 {

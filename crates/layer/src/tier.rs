@@ -119,6 +119,21 @@ fn pick_fallback(props: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
 }
 
 impl Tier {
+    /// Returns true when the physical device has distinct pure `DEVICE_LOCAL`
+    /// memory and a host-visible coherent fallback on a non-device-local heap
+    /// (i.e. not UMA / integrated / CPU software rendering).
+    #[must_use]
+    pub fn has_discrete_heaps(props: &vk::PhysicalDeviceMemoryProperties) -> bool {
+        if pick_fallback(props).is_none() {
+            return false;
+        }
+        (0..props.memory_type_count).any(|i| {
+            let t = props.memory_types[i as usize];
+            has(t.property_flags, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                && !has(t.property_flags, vk::MemoryPropertyFlags::HOST_VISIBLE)
+        })
+    }
+
     /// Decides whether tiering makes sense on this device and builds the state.
     ///
     /// Returns `None` (pure pass-through) when tiering is disabled, there is no
@@ -452,12 +467,14 @@ mod tests {
 
     #[test]
     fn disabled_when_not_tier_mode_or_unified_memory() {
+        assert!(Tier::has_discrete_heaps(&discrete_gpu()));
         let mut off = cfg(0.5);
         off.mode = Mode::Passthrough;
         assert!(Tier::plan(&off, &discrete_gpu(), &[], Some(MIB)).is_none());
         let mut uma = discrete_gpu();
         uma.memory_types[1].heap_index = 0;
         uma.memory_types[3].heap_index = 0;
+        assert!(!Tier::has_discrete_heaps(&uma));
         assert!(Tier::plan(&cfg(0.5), &uma, &[], Some(MIB)).is_none());
         assert!(Tier::plan(&cfg(0.5), &discrete_gpu(), &[], None).is_none());
     }

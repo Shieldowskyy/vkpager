@@ -93,3 +93,28 @@ pages 2D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
   `state` and `submit_gate` with `VKPAGER_WATCHDOG_MS` timeout. Timeout or
   `VK_ERROR_DEVICE_LOST` trips the watchdog permanently for the device and
   avoids resetting potentially in-flight command buffers.
+
+## Compatibility layer fixes (M8)
+
+- **Multi-device, multi-GPU & `vkGetInstanceProcAddr`**: `DeviceData` holds
+  `track_next: NextTable` unconditionally so pass-through devices (e.g. UMA /
+  `llvmpipe`) forward cleanly even when a device hook was resolved via
+  `vkGetInstanceProcAddr` (common in Wine/Proton). `caps::detect` skips
+  `vkCreateDevice` augmentation on non-discrete heaps
+  (`Tier::has_discrete_heaps`). `VKPAGER_TRACE` appends `.<seq>` for secondary
+  devices so concurrent devices never clobber one trace file.
+- **DXVK / VKD3D-Proton hooks**: `is_image_eligible` accepts
+  `VkImageFormatListCreateInfo` in `pNext` (unlocking `MUTABLE_FORMAT` typeless
+  D3D11/D3D12 textures for sparse paging). `try_virtual_allocate` and
+  `chain_is_redirectable` accept `VkMemoryAllocateFlagsInfo` with
+  `deviceMask == 0` and at most `DEVICE_ADDRESS`, replaying those flags on
+  lazy materialization (with duplicate-race cleanup for free-threaded binds) and
+  preserving `pNext` in `vkBind*Memory2(KHR)`. Added hooks for
+  `vkGetDevice{Buffer,Image}MemoryRequirements(KHR)`,
+  `vkSetDeviceMemoryPriorityEXT`, `vkMapMemory2(KHR)`, `vkUnmapMemory(2)(KHR)`,
+  `vkGetDeviceMemoryOpaqueCaptureAddress(KHR)`, push-descriptor templates, and
+  KHR indirect-count aliases.
+- **`VK_EXT_descriptor_buffer` sync guard**: when an app enables
+  `VK_EXT_descriptor_buffer`, `wrap_queue_submit(2)` waits on and marks busy all
+  live sparse resources conservatively so `vkQueueBindSparse` cannot race with
+  bindless descriptor-buffer shader reads.

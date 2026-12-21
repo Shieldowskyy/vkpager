@@ -20,6 +20,8 @@ pub struct SparseCaps {
     pub sparse_images: bool,
     /// Whether `VK_KHR_timeline_semaphore` must be added to enabled extensions.
     pub add_timeline_ext: bool,
+    /// Whether the application enabled `VK_EXT_descriptor_buffer` on this device.
+    pub has_descriptor_buffer: bool,
     /// Planned private queue slots for transfer and sparse binding.
     pub queues: QueuePlan,
 }
@@ -186,6 +188,27 @@ pub unsafe fn collect_app_queue_counts(info: &vk::DeviceCreateInfo<'_>) -> AppQu
     counts
 }
 
+/// Returns whether `target` is listed in `info.pp_enabled_extension_names`.
+///
+/// # Safety
+/// `info` must be a valid `VkDeviceCreateInfo`.
+pub unsafe fn has_enabled_extension(info: &vk::DeviceCreateInfo<'_>, target: &CStr) -> bool {
+    if info.pp_enabled_extension_names.is_null() || info.enabled_extension_count == 0 {
+        return false;
+    }
+    // SAFETY: caller guarantees `enabled_extension_count` valid C string pointers.
+    let exts = unsafe {
+        std::slice::from_raw_parts(
+            info.pp_enabled_extension_names,
+            info.enabled_extension_count as usize,
+        )
+    };
+    exts.iter().any(|&p| {
+        // SAFETY: extension names are valid NUL-terminated C strings.
+        !p.is_null() && unsafe { CStr::from_ptr(p) } == target
+    })
+}
+
 /// Probes physical device sparse and timeline-semaphore support and chooses
 /// private queues. Returns `None` to fall back to M4 `tier` mode.
 pub fn detect(
@@ -193,12 +216,20 @@ pub fn detect(
     instance: &InstanceData,
     pd: vk::PhysicalDevice,
     app_queues: &AppQueueCounts,
+    has_descriptor_buffer: bool,
 ) -> Option<SparseCaps> {
     if !cfg.mode.uses_sparse() || !crate::memory::is_app_allowed(cfg, instance) {
         return None;
     }
     if instance.api_version < vk::API_VERSION_1_1 {
         log::info!("sparse mode needs Vulkan 1.1+ instance API; falling back to tier");
+        return None;
+    }
+    // Skip augmentation completely on UMA / integrated / CPU devices (pass-through).
+    // SAFETY: valid instance and physical device.
+    let mem_props = unsafe { instance.instance.get_physical_device_memory_properties(pd) };
+    if !crate::tier::Tier::has_discrete_heaps(&mem_props) {
+        log::info!("unified-memory device; skipping sparse augmentation");
         return None;
     }
     // SAFETY: valid instance and physical device.
@@ -259,6 +290,7 @@ pub fn detect(
         sparse_buffers: has_buf,
         sparse_images,
         add_timeline_ext: has_khr_ext,
+        has_descriptor_buffer,
         queues,
     })
 }

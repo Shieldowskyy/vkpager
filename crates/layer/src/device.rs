@@ -1,11 +1,15 @@
 //! `vkCreateDevice` / `vkDestroyDevice` hooks.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ash::vk;
 
 use crate::error::LayerError;
 use crate::ffi::{self, DeviceCreateInfo};
 use crate::guard::guard;
 use crate::registry::{self, DeviceData};
+
+static TRACE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// # Safety
 /// Called by the loader with valid Vulkan arguments.
@@ -53,14 +57,20 @@ unsafe fn try_create(
         ((*link).next_get_device_proc_addr, next_link)
     };
 
-    // Collect application queue counts before any augmentation.
+    // Collect application queue counts and extension flags before any augmentation.
     // SAFETY: `info` is valid for the call.
-    let app_queues = unsafe { crate::sparse::caps::collect_app_queue_counts(&*info) };
+    let (app_queues, has_descriptor_buffer) = unsafe {
+        (
+            crate::sparse::caps::collect_app_queue_counts(&*info),
+            crate::sparse::caps::has_enabled_extension(&*info, c"VK_EXT_descriptor_buffer"),
+        )
+    };
     let sparse_caps = crate::sparse::caps::detect(
         crate::config::get(),
         &instance,
         physical_device,
         &app_queues,
+        has_descriptor_buffer,
     );
 
     let (result, used_caps) = if let Some(caps) = sparse_caps {
@@ -127,16 +137,29 @@ unsafe fn try_create(
                 t.set_budget_prober(p);
             }
         }
-        let track = tier.as_ref().map(|_| {
-            crate::track::Track::new(
-                crate::track::NextTable::resolve(next_gdpa, handle),
-                crate::config::get().trace_path.as_deref(),
-            )
-        });
+        let track_next = crate::track::NextTable::resolve(next_gdpa, handle);
+        let trace_file = if tier.is_some() {
+            crate::config::get().trace_path.as_deref().map(|p| {
+                let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
+                if seq == 0 {
+                    p.to_owned()
+                } else {
+                    let suffixed = format!("{p}.{seq}");
+                    log::info!("multi-device trace output: {suffixed}");
+                    suffixed
+                }
+            })
+        } else {
+            None
+        };
+        let track = tier
+            .as_ref()
+            .map(|_| crate::track::Track::new(trace_file.as_deref()));
         registry::insert_device(
             device_key,
             DeviceData {
                 track,
+                track_next,
                 tier,
                 sparse,
                 next,

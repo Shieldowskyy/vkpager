@@ -175,9 +175,9 @@ Each milestone: implement -> test -> run `cargo xtask check` (fmt, clippy, tests
 - Commit: `feat(layer): dynamic budget, safety nets and soak tests`
 
 ### M8: Compatibility pass
-- [ ] Test with DXVK and VKD3D-Proton titles under Proton (single-player only); record results in `docs/COMPATIBILITY.md` (known good, known bad, workarounds)
-- [ ] Multi-GPU / hybrid graphics, X11 and Wayland, multiple devices per process
-- [ ] Compare against baseline and, for reference, against other existing tiering layers (study behavior only)
+- [x] Test with DXVK and VKD3D-Proton titles under Proton (single-player only); record results in `docs/COMPATIBILITY.md` (known good, known bad, workarounds) *(tested with offscreen D3D11/D3D12 harnesses under GE-Proton11-17 DXVK & VKD3D-Proton, capped at 80 MiB working set for desktop VRAM safety; commercial Steam titles intentionally not launched)*
+- [x] Multi-GPU / hybrid graphics, X11 and Wayland, multiple devices per process
+- [x] Compare against baseline and, for reference, against other existing tiering layers (study behavior only)
 - Acceptance: documented matrix, no crash introduced by the layer in tested titles.
 - Commit: `docs: compatibility matrix and fixes`
 

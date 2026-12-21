@@ -31,6 +31,8 @@ pub struct VirtualMem {
     pub size: u64,
     /// Original requested `memory_type_index`.
     pub memory_type_index: u32,
+    /// Permitted `VkMemoryAllocateFlags` (e.g. `DEVICE_ADDRESS`) to replay on materialization.
+    pub alloc_flags: vk::MemoryAllocateFlags,
     /// Real driver backing allocated lazily if a non-sparse resource binds here.
     pub real_backing: Option<vk::DeviceMemory>,
     /// Sparse `AllocId`s whose lifetime is associated with this `vmem`.
@@ -204,10 +206,30 @@ pub fn is_buffer_eligible(info: &vk::BufferCreateInfo<'_>, min_bytes: u64) -> bo
     info.usage.contains(vk::BufferUsageFlags::TRANSFER_DST) && info.usage.intersects(eligible_usage)
 }
 
+/// Checks whether every node in an image creation `pNext` chain is safe for
+/// sparse image creation. DXVK and VKD3D-Proton attach `VkImageFormatListCreateInfo`
+/// to nearly all D3D11/D3D12 typeless textures.
+///
+/// # Safety
+/// `next` must be null or point to a valid Vulkan `pNext` chain.
+unsafe fn image_chain_is_eligible(mut next: *const c_void) -> bool {
+    while !next.is_null() {
+        let base = next.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: every structure in a valid pNext chain starts with sType/pNext.
+        let (s_type, following) = unsafe { ((*base).s_type, (*base).p_next) };
+        if s_type != vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO {
+            return false;
+        }
+        next = following.cast();
+    }
+    true
+}
+
 /// Checks whether a 2D image creation request is eligible to be made sparse.
 #[must_use]
 pub fn is_image_eligible(info: &vk::ImageCreateInfo<'_>, min_bytes: u64) -> bool {
-    if !info.p_next.is_null()
+    // SAFETY: `info` is a valid `VkImageCreateInfo` reference.
+    if !unsafe { image_chain_is_eligible(info.p_next) }
         || info.image_type != vk::ImageType::TYPE_2D
         || info.tiling != vk::ImageTiling::OPTIMAL
         || info.samples != vk::SampleCountFlags::TYPE_1
@@ -385,6 +407,19 @@ mod tests {
         let bc7 = good.format(vk::Format::BC7_UNORM_BLOCK);
         assert!(!is_image_eligible(&bc7, 1024 * 1024)); // 256 KiB compressed
         assert!(is_image_eligible(&bc7, 64 * 1024));
+
+        // DXVK/VKD3D-Proton pattern: MUTABLE_FORMAT + VkImageFormatListCreateInfo.
+        let view_formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
+        let mut fmt_list = vk::ImageFormatListCreateInfo::default().view_formats(&view_formats);
+        let mutable = good
+            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+            .push_next(&mut fmt_list);
+        assert!(is_image_eligible(&mutable, 1024 * 1024));
+
+        // External memory images must stay ineligible even with valid format/size.
+        let mut ext = vk::ExternalMemoryImageCreateInfo::default();
+        let external = good.push_next(&mut ext);
+        assert!(!is_image_eligible(&external, 64 * 1024));
     }
 
     #[test]

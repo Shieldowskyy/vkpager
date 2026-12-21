@@ -145,10 +145,60 @@ pub fn resolve_next(gdpa: vk::PFN_vkGetDeviceProcAddr, device: vk::Device) -> Ne
             buffer_requirements2_khr: cast_fn(get(c"vkGetBufferMemoryRequirements2KHR")),
             image_requirements2: cast_fn(get(c"vkGetImageMemoryRequirements2")),
             image_requirements2_khr: cast_fn(get(c"vkGetImageMemoryRequirements2KHR")),
+            device_buffer_requirements: cast_fn(get(c"vkGetDeviceBufferMemoryRequirements")),
+            device_buffer_requirements_khr: cast_fn(get(c"vkGetDeviceBufferMemoryRequirementsKHR")),
+            device_image_requirements: cast_fn(get(c"vkGetDeviceImageMemoryRequirements")),
+            device_image_requirements_khr: cast_fn(get(c"vkGetDeviceImageMemoryRequirementsKHR")),
             get_device_queue2: cast_fn(get(c"vkGetDeviceQueue2")),
+            set_device_memory_priority: cast_fn(get(c"vkSetDeviceMemoryPriorityEXT")),
+            map_memory2: cast_fn(get(c"vkMapMemory2")),
+            map_memory2_khr: cast_fn(get(c"vkMapMemory2KHR")),
+            unmap_memory2: cast_fn(get(c"vkUnmapMemory2")),
+            unmap_memory2_khr: cast_fn(get(c"vkUnmapMemory2KHR")),
+            opaque_capture_address: cast_fn(get(c"vkGetDeviceMemoryOpaqueCaptureAddress")),
+            opaque_capture_address_khr: cast_fn(get(c"vkGetDeviceMemoryOpaqueCaptureAddressKHR")),
             set_debug_utils_object_name: cast_fn(get(c"vkSetDebugUtilsObjectNameEXT")),
             set_debug_utils_object_tag: cast_fn(get(c"vkSetDebugUtilsObjectTagEXT")),
         }
+    }
+}
+
+/// Returns our hook for a device-level function resolved via `vkGetInstanceProcAddr`.
+/// Every hook checks device state dynamically and forwards cleanly when inactive.
+pub fn instance_device_hook(name: &[u8]) -> vk::PFN_vkVoidFunction {
+    match name {
+        b"vkAllocateMemory" => void_fn!(allocate_memory),
+        b"vkFreeMemory" => void_fn!(free_memory),
+        b"vkGetBufferMemoryRequirements" => void_fn!(get_buffer_memory_requirements),
+        b"vkGetImageMemoryRequirements" => void_fn!(get_image_memory_requirements),
+        b"vkGetBufferMemoryRequirements2" => void_fn!(get_buffer_memory_requirements2),
+        b"vkGetBufferMemoryRequirements2KHR" => void_fn!(get_buffer_memory_requirements2_khr),
+        b"vkGetImageMemoryRequirements2" => void_fn!(get_image_memory_requirements2),
+        b"vkGetImageMemoryRequirements2KHR" => void_fn!(get_image_memory_requirements2_khr),
+        b"vkGetDeviceBufferMemoryRequirements" => void_fn!(get_device_buffer_memory_requirements),
+        b"vkGetDeviceBufferMemoryRequirementsKHR" => {
+            void_fn!(get_device_buffer_memory_requirements_khr)
+        }
+        b"vkGetDeviceImageMemoryRequirements" => void_fn!(get_device_image_memory_requirements),
+        b"vkGetDeviceImageMemoryRequirementsKHR" => {
+            void_fn!(get_device_image_memory_requirements_khr)
+        }
+        b"vkGetDeviceQueue" => void_fn!(get_device_queue),
+        b"vkGetDeviceQueue2" => void_fn!(get_device_queue2),
+        b"vkDeviceWaitIdle" => void_fn!(device_wait_idle),
+        b"vkGetDeviceMemoryCommitment" => void_fn!(get_device_memory_commitment),
+        b"vkSetDeviceMemoryPriorityEXT" => void_fn!(set_device_memory_priority),
+        b"vkMapMemory" => void_fn!(map_memory),
+        b"vkUnmapMemory" => void_fn!(unmap_memory),
+        b"vkMapMemory2" => void_fn!(map_memory2),
+        b"vkMapMemory2KHR" => void_fn!(map_memory2_khr),
+        b"vkUnmapMemory2" => void_fn!(unmap_memory2),
+        b"vkUnmapMemory2KHR" => void_fn!(unmap_memory2_khr),
+        b"vkGetDeviceMemoryOpaqueCaptureAddress" => void_fn!(get_opaque_capture_address),
+        b"vkGetDeviceMemoryOpaqueCaptureAddressKHR" => void_fn!(get_opaque_capture_address_khr),
+        b"vkSetDebugUtilsObjectNameEXT" => void_fn!(set_debug_utils_object_name),
+        b"vkSetDebugUtilsObjectTagEXT" => void_fn!(set_debug_utils_object_tag),
+        _ => None,
     }
 }
 
@@ -172,6 +222,24 @@ pub fn device_hook(name: &[u8], data: &DeviceData) -> vk::PFN_vkVoidFunction {
         b"vkGetImageMemoryRequirements2KHR" if data.next.image_requirements2_khr.is_some() => {
             void_fn!(get_image_memory_requirements2_khr)
         }
+        b"vkGetDeviceBufferMemoryRequirements"
+            if data.next.device_buffer_requirements.is_some() =>
+        {
+            void_fn!(get_device_buffer_memory_requirements)
+        }
+        b"vkGetDeviceBufferMemoryRequirementsKHR"
+            if data.next.device_buffer_requirements_khr.is_some() =>
+        {
+            void_fn!(get_device_buffer_memory_requirements_khr)
+        }
+        b"vkGetDeviceImageMemoryRequirements" if data.next.device_image_requirements.is_some() => {
+            void_fn!(get_device_image_memory_requirements)
+        }
+        b"vkGetDeviceImageMemoryRequirementsKHR"
+            if data.next.device_image_requirements_khr.is_some() =>
+        {
+            void_fn!(get_device_image_memory_requirements_khr)
+        }
         b"vkGetDeviceQueue" if data.sparse.is_some() => void_fn!(get_device_queue),
         b"vkGetDeviceQueue2" if data.sparse.is_some() && data.next.get_device_queue2.is_some() => {
             void_fn!(get_device_queue2)
@@ -180,7 +248,35 @@ pub fn device_hook(name: &[u8], data: &DeviceData) -> vk::PFN_vkVoidFunction {
         b"vkGetDeviceMemoryCommitment" if data.sparse.is_some() => {
             void_fn!(get_device_memory_commitment)
         }
+        b"vkSetDeviceMemoryPriorityEXT"
+            if data.sparse.is_some() && data.next.set_device_memory_priority.is_some() =>
+        {
+            void_fn!(set_device_memory_priority)
+        }
         b"vkMapMemory" if data.sparse.is_some() => void_fn!(map_memory),
+        b"vkUnmapMemory" if data.sparse.is_some() => void_fn!(unmap_memory),
+        b"vkMapMemory2" if data.sparse.is_some() && data.next.map_memory2.is_some() => {
+            void_fn!(map_memory2)
+        }
+        b"vkMapMemory2KHR" if data.sparse.is_some() && data.next.map_memory2_khr.is_some() => {
+            void_fn!(map_memory2_khr)
+        }
+        b"vkUnmapMemory2" if data.sparse.is_some() && data.next.unmap_memory2.is_some() => {
+            void_fn!(unmap_memory2)
+        }
+        b"vkUnmapMemory2KHR" if data.sparse.is_some() && data.next.unmap_memory2_khr.is_some() => {
+            void_fn!(unmap_memory2_khr)
+        }
+        b"vkGetDeviceMemoryOpaqueCaptureAddress"
+            if data.sparse.is_some() && data.next.opaque_capture_address.is_some() =>
+        {
+            void_fn!(get_opaque_capture_address)
+        }
+        b"vkGetDeviceMemoryOpaqueCaptureAddressKHR"
+            if data.sparse.is_some() && data.next.opaque_capture_address_khr.is_some() =>
+        {
+            void_fn!(get_opaque_capture_address_khr)
+        }
         b"vkSetDebugUtilsObjectNameEXT"
             if data.sparse.is_some() && data.next.set_debug_utils_object_name.is_some() =>
         {
@@ -207,14 +303,27 @@ pub fn device_data_for<H: vk::Handle>(handle: H) -> Option<Arc<DeviceData>> {
 }
 
 /// Only plain allocations may be redirected. Dedicated, exported, imported,
-/// device-address and any unknown structure keep their requested memory type.
+/// capture-replay, device-mask, and any unknown structure keep their requested type.
+/// `VkMemoryAllocateFlagsInfo` with `deviceMask == 0` and only `DEVICE_ADDRESS`
+/// is permitted so VKD3D-Proton / DXVK heaps can spill cleanly when allowed.
 unsafe fn chain_is_redirectable(mut next: *const c_void) -> bool {
+    const FLAGS: vk::StructureType = vk::StructureType::MEMORY_ALLOCATE_FLAGS_INFO;
     while !next.is_null() {
         let base = next.cast::<vk::BaseInStructure<'_>>();
         // SAFETY: every structure in a valid pNext chain starts with sType/pNext.
         let (s_type, following) = unsafe { ((*base).s_type, (*base).p_next) };
-        if s_type != MEMORY_PRIORITY_ALLOCATE_INFO_EXT {
-            return false;
+        match s_type {
+            s if s == MEMORY_PRIORITY_ALLOCATE_INFO_EXT => {}
+            s if s == FLAGS => {
+                // SAFETY: matched sType.
+                let fi = unsafe { &*next.cast::<vk::MemoryAllocateFlagsInfo<'_>>() };
+                if fi.device_mask != 0
+                    || !(fi.flags & !vk::MemoryAllocateFlags::DEVICE_ADDRESS).is_empty()
+                {
+                    return false;
+                }
+            }
+            _ => return false,
         }
         next = following.cast();
     }
@@ -276,15 +385,24 @@ pub unsafe extern "system" fn allocate_memory(
 }
 
 /// Memory shared with other APIs or addressed by raw pointers must stay put:
-/// anything beyond a priority hint or a dedicated-allocation marker pins it.
+/// anything beyond a priority hint, dedicated marker, or empty alloc flags pins it.
 unsafe fn chain_pins(mut next: *const c_void) -> bool {
     const DEDICATED: vk::StructureType = vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO;
+    const FLAGS: vk::StructureType = vk::StructureType::MEMORY_ALLOCATE_FLAGS_INFO;
     while !next.is_null() {
         let base = next.cast::<vk::BaseInStructure<'_>>();
         // SAFETY: nodes of a valid pNext chain start with sType/pNext.
         let (s_type, following) = unsafe { ((*base).s_type, (*base).p_next) };
-        if s_type != MEMORY_PRIORITY_ALLOCATE_INFO_EXT && s_type != DEDICATED {
-            return true;
+        match s_type {
+            s if s == MEMORY_PRIORITY_ALLOCATE_INFO_EXT || s == DEDICATED => {}
+            s if s == FLAGS => {
+                // SAFETY: matched sType.
+                let fi = unsafe { &*next.cast::<vk::MemoryAllocateFlagsInfo<'_>>() };
+                if fi.flags.contains(vk::MemoryAllocateFlags::DEVICE_ADDRESS) {
+                    return true;
+                }
+            }
+            _ => return true,
         }
         next = following.cast();
     }
@@ -537,6 +655,162 @@ pub unsafe extern "system" fn map_memory(
     unsafe { (data.fp.map_memory)(device, memory, offset, size, flags, pp_data) }
 }
 
+/// Hook for `vkUnmapMemory` ignoring virtual handles safely.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn unmap_memory(device: vk::Device, memory: vk::DeviceMemory) {
+    let Some(data) = device_data(device) else {
+        return;
+    };
+    if crate::sparse::resource::is_vmem(vk::Handle::as_raw(memory)) {
+        return;
+    }
+    // SAFETY: forwarding unchanged.
+    unsafe { (data.fp.unmap_memory)(device, memory) };
+}
+
+macro_rules! map_memory2_hook {
+    ($name:ident, $field:ident) => {
+        /// Hook for a `vkMapMemory2` variant rejecting direct CPU maps on virtual handles.
+        ///
+        /// # Safety
+        /// Called by the loader with valid Vulkan arguments.
+        pub unsafe extern "system" fn $name(
+            device: vk::Device,
+            info: *const vk::MemoryMapInfoKHR<'_>,
+            pp_data: *mut *mut c_void,
+        ) -> vk::Result {
+            let Some(data) = device_data(device) else {
+                return vk::Result::ERROR_UNKNOWN;
+            };
+            let Some(next) = data.next.$field else {
+                return vk::Result::ERROR_UNKNOWN;
+            };
+            if !info.is_null() {
+                // SAFETY: `info` is valid for the call.
+                let mem = unsafe { (*info).memory };
+                if crate::sparse::resource::is_vmem(vk::Handle::as_raw(mem)) {
+                    return vk::Result::ERROR_MEMORY_MAP_FAILED;
+                }
+            }
+            // SAFETY: forwarding unchanged.
+            unsafe { next(device, info, pp_data) }
+        }
+    };
+}
+map_memory2_hook!(map_memory2, map_memory2);
+map_memory2_hook!(map_memory2_khr, map_memory2_khr);
+
+macro_rules! unmap_memory2_hook {
+    ($name:ident, $field:ident) => {
+        /// Hook for a `vkUnmapMemory2` variant ignoring virtual handles safely.
+        ///
+        /// # Safety
+        /// Called by the loader with valid Vulkan arguments.
+        pub unsafe extern "system" fn $name(
+            device: vk::Device,
+            info: *const vk::MemoryUnmapInfoKHR<'_>,
+        ) -> vk::Result {
+            let Some(data) = device_data(device) else {
+                return vk::Result::ERROR_UNKNOWN;
+            };
+            let Some(next) = data.next.$field else {
+                return vk::Result::SUCCESS;
+            };
+            if !info.is_null() {
+                // SAFETY: `info` is valid for the call.
+                let mem = unsafe { (*info).memory };
+                if crate::sparse::resource::is_vmem(vk::Handle::as_raw(mem)) {
+                    return vk::Result::SUCCESS;
+                }
+            }
+            // SAFETY: forwarding unchanged.
+            unsafe { next(device, info) }
+        }
+    };
+}
+unmap_memory2_hook!(unmap_memory2, unmap_memory2);
+unmap_memory2_hook!(unmap_memory2_khr, unmap_memory2_khr);
+
+/// Hook for `vkSetDeviceMemoryPriorityEXT` translating or skipping virtual handles.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn set_device_memory_priority(
+    device: vk::Device,
+    memory: vk::DeviceMemory,
+    priority: f32,
+) {
+    guard((), || {
+        let Some(data) = device_data(device) else {
+            return;
+        };
+        let Some(next) = data.next.set_device_memory_priority else {
+            return;
+        };
+        if let Some(sparse) = &data.sparse {
+            if let Some(real_opt) = sparse.real_backing_of(memory) {
+                if let Some(real) = real_opt {
+                    // SAFETY: forwarding materialized driver backing handle.
+                    unsafe { next(device, real, priority) };
+                }
+                return;
+            }
+        }
+        if crate::sparse::resource::is_vmem(vk::Handle::as_raw(memory)) {
+            return;
+        }
+        // SAFETY: forwarding unchanged.
+        unsafe { next(device, memory, priority) };
+    });
+}
+
+macro_rules! opaque_capture_addr_hook {
+    ($name:ident, $field:ident) => {
+        /// Hook for `vkGetDeviceMemoryOpaqueCaptureAddress(KHR)` translating virtual handles.
+        ///
+        /// # Safety
+        /// Called by the loader with valid Vulkan arguments.
+        pub unsafe extern "system" fn $name(
+            device: vk::Device,
+            info: *const vk::DeviceMemoryOpaqueCaptureAddressInfo<'_>,
+        ) -> u64 {
+            guard(0, || {
+                let Some(data) = device_data(device) else {
+                    return 0;
+                };
+                let Some(next) = data.next.$field else {
+                    return 0;
+                };
+                if info.is_null() {
+                    // SAFETY: forwarding unchanged.
+                    return unsafe { next(device, info) };
+                }
+                // SAFETY: `info` is valid for the call.
+                let orig = unsafe { &*info };
+                if let Some(sparse) = &data.sparse {
+                    if let Some(real_opt) = sparse.real_backing_of(orig.memory) {
+                        return real_opt.map_or(0, |real| {
+                            let mut patched = *orig;
+                            patched.memory = real;
+                            // SAFETY: forwarding with materialized real handle.
+                            unsafe { next(device, &patched) }
+                        });
+                    }
+                }
+                if crate::sparse::resource::is_vmem(vk::Handle::as_raw(orig.memory)) {
+                    return 0;
+                }
+                // SAFETY: forwarding unchanged.
+                unsafe { next(device, info) }
+            })
+        }
+    };
+}
+opaque_capture_addr_hook!(get_opaque_capture_address, opaque_capture_address);
+opaque_capture_addr_hook!(get_opaque_capture_address_khr, opaque_capture_address_khr);
+
 /// Hook for `vkSetDebugUtilsObjectNameEXT` skipping virtual handles.
 ///
 /// # Safety
@@ -706,4 +980,69 @@ requirements2_hook!(
     image,
     adjust_image_requirements2,
     is_sparse_image
+);
+
+macro_rules! device_requirements_hook {
+    ($name:ident, $field:ident, $info:ty, $will_be_sparse:ident) => {
+        /// Hook for a `vkGetDevice*MemoryRequirements(KHR)` variant.
+        ///
+        /// # Safety
+        /// Called by the loader with valid Vulkan arguments.
+        pub unsafe extern "system" fn $name(
+            device: vk::Device,
+            info: *const $info,
+            out: *mut vk::MemoryRequirements2<'_>,
+        ) {
+            let Some(data) = device_data(device) else {
+                return;
+            };
+            let Some(next) = data.next.$field else { return };
+            // SAFETY: forwarding unchanged; `out` is valid after the call.
+            unsafe {
+                next(device, info, out);
+                let mut skip_observe = false;
+                if let Some(sparse) = &data.sparse {
+                    if !info.is_null() && !(*info).p_create_info.is_null() {
+                        let create_info = &*(*info).p_create_info;
+                        if sparse.$will_be_sparse(create_info) {
+                            crate::sparse::resource::clear_dedicated_requirements(out);
+                            (*out).memory_requirements.alignment = (*out)
+                                .memory_requirements
+                                .alignment
+                                .max(crate::sparse::arena::PAGE_SIZE);
+                            skip_observe = true;
+                        }
+                    }
+                }
+                if !skip_observe {
+                    observe(&data, (*out).memory_requirements.memory_type_bits);
+                }
+            }
+        }
+    };
+}
+
+device_requirements_hook!(
+    get_device_buffer_memory_requirements,
+    device_buffer_requirements,
+    vk::DeviceBufferMemoryRequirements<'_>,
+    will_be_sparse_buffer
+);
+device_requirements_hook!(
+    get_device_buffer_memory_requirements_khr,
+    device_buffer_requirements_khr,
+    vk::DeviceBufferMemoryRequirements<'_>,
+    will_be_sparse_buffer
+);
+device_requirements_hook!(
+    get_device_image_memory_requirements,
+    device_image_requirements,
+    vk::DeviceImageMemoryRequirements<'_>,
+    will_be_sparse_image
+);
+device_requirements_hook!(
+    get_device_image_memory_requirements_khr,
+    device_image_requirements_khr,
+    vk::DeviceImageMemoryRequirements<'_>,
+    will_be_sparse_image
 );

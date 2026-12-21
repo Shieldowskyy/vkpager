@@ -71,7 +71,6 @@ impl NextTable {
 pub struct Track {
     /// The resource graph.
     pub tracker: Tracker,
-    next: NextTable,
     trace: Mutex<Option<BufWriter<File>>>,
     calls: AtomicU64,
     track_ns: AtomicU64,
@@ -79,7 +78,7 @@ pub struct Track {
 
 impl Track {
     /// Creates tracking state; `trace_path` enables the access trace file.
-    pub fn new(next: NextTable, trace_path: Option<&str>) -> Self {
+    pub fn new(trace_path: Option<&str>) -> Self {
         let trace = trace_path.and_then(|p| match File::create(p) {
             Ok(f) => Some(BufWriter::new(f)),
             Err(e) => {
@@ -89,7 +88,6 @@ impl Track {
         });
         Self {
             tracker: Tracker::default(),
-            next,
             trace: Mutex::new(trace),
             calls: AtomicU64::new(0),
             track_ns: AtomicU64::new(0),
@@ -212,9 +210,17 @@ fn class_index(c: Option<ResourceClass>) -> usize {
 
 /// Returns our hook for `name` if tracking is on and the next layer has it.
 pub fn device_hook(name: &[u8], data: &DeviceData) -> vk::PFN_vkVoidFunction {
-    let track = data.track.as_ref()?;
+    data.track.as_ref()?;
     let index = NAMES.iter().position(|n| n.as_bytes() == name)?;
-    track.next.ptrs.get(index).copied().flatten()?;
+    data.track_next.ptrs.get(index).copied().flatten()?;
+    hook_for(index)
+}
+
+/// Returns our hook for `name` when resolved through `vkGetInstanceProcAddr`.
+/// Every hook looks up `d.track_next` first and forwards unchanged when
+/// tracking is inactive on a given device (e.g. UMA pass-through).
+pub fn instance_device_hook(name: &[u8]) -> vk::PFN_vkVoidFunction {
+    let index = NAMES.iter().position(|n| n.as_bytes() == name)?;
     hook_for(index)
 }
 
@@ -307,13 +313,13 @@ macro_rules! hook {
         #[allow(unused_variables)]
         pub unsafe extern "system" fn $fname($h: $ht $(, $a: $t)*) -> $ret {
             let Some($d) = device_data_for($h) else { return $dflt };
-            let Some($tr) = $d.track.as_ref() else { return $dflt };
             // SAFETY: the pointer was resolved by name for exactly this hook.
-            let Some(next) = (unsafe { $tr.next.get::<$pfn>(Fn::$variant) }) else {
+            let Some(next) = (unsafe { $d.track_next.get::<$pfn>(Fn::$variant) }) else {
                 return $dflt;
             };
             // SAFETY: forwarding the application's arguments unchanged.
             let $res = unsafe { next($h $(, $a)*) };
+            let Some($tr) = $d.track.as_ref() else { return $res };
             let start = Instant::now();
             guard((), || $body);
             $tr.add_time(start.elapsed());
@@ -330,13 +336,13 @@ macro_rules! hook {
         #[allow(unused_variables)]
         pub unsafe extern "system" fn $fname($h: $ht $(, $a: $t)*) {
             let Some($d) = device_data_for($h) else { return };
-            let Some($tr) = $d.track.as_ref() else { return };
             // SAFETY: the pointer was resolved by name for exactly this hook.
-            let Some(next) = (unsafe { $tr.next.get::<$pfn>(Fn::$variant) }) else {
+            let Some(next) = (unsafe { $d.track_next.get::<$pfn>(Fn::$variant) }) else {
                 return;
             };
             // SAFETY: forwarding the application's arguments unchanged.
             unsafe { next($h $(, $a)*) };
+            let Some($tr) = $d.track.as_ref() else { return };
             let start = Instant::now();
             guard((), || $body);
             $tr.add_time(start.elapsed());
@@ -363,11 +369,12 @@ pub unsafe extern "system" fn create_buffer(
     let Some(d) = device_data_for(device) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
+    let Some(next) = (unsafe { d.track_next.get::<vk::PFN_vkCreateBuffer>(Fn::CreateBuffer) })
+    else {
         return ERR;
     };
-    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkCreateBuffer>(Fn::CreateBuffer) }) else {
-        return ERR;
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(device, info, alloc, out) };
     };
     let sparse_res = d.sparse.as_ref().and_then(|s| {
         guard_opt(|| unsafe { s.create_buffer(device, &d.fp, info, alloc, out) }).flatten()
@@ -402,8 +409,14 @@ pub unsafe extern "system" fn destroy_buffer(
     let Some(d) = device_data_for(device) else {
         return;
     };
-    let Some(t) = d.track.as_ref() else { return };
-    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkDestroyBuffer>(Fn::DestroyBuffer) }) else {
+    let Some(next) = (unsafe {
+        d.track_next
+            .get::<vk::PFN_vkDestroyBuffer>(Fn::DestroyBuffer)
+    }) else {
+        return;
+    };
+    let Some(t) = d.track.as_ref() else {
+        unsafe { next(device, buffer, alloc) };
         return;
     };
     if let Some(s) = d.sparse.as_ref() {
@@ -428,14 +441,14 @@ pub unsafe extern "system" fn bind_buffer_memory(
     let Some(d) = device_data_for(device) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
-        return ERR;
-    };
     let Some(next) = (unsafe {
-        t.next
+        d.track_next
             .get::<vk::PFN_vkBindBufferMemory>(Fn::BindBufferMemory)
     }) else {
         return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(device, buffer, memory, offset) };
     };
     let sparse_res = match (&d.sparse, &d.tier) {
         (Some(s), Some(tier)) => {
@@ -477,9 +490,21 @@ unsafe fn bind_buffers2(
         let mut status = OK;
         if let (Some(s), Some(tier)) = (&d.sparse, &d.tier) {
             for i in entries {
-                let r = s
-                    .bind_buffer(device, &d.fp, tier, i.buffer, i.memory, i.memory_offset)
-                    .unwrap_or_else(|| unsafe { next(device, 1, i) });
+                let r = if let Some(sr) = s.try_bind_sparse_buffer(i.buffer, i.memory) {
+                    sr
+                } else if crate::sparse::resource::is_vmem(i.memory.as_raw()) {
+                    match s.materialize_for_buffer(device, &d.fp, tier, i.buffer, i.memory) {
+                        Ok(real) => {
+                            let mut patched = *i;
+                            patched.memory = real;
+                            // SAFETY: preserve `i.p_next` while replacing virtual handle.
+                            unsafe { next(device, 1, &patched) }
+                        }
+                        Err(e) => e,
+                    }
+                } else {
+                    unsafe { next(device, 1, i) }
+                };
                 if r != OK {
                     status = r;
                     break;
@@ -514,14 +539,14 @@ pub unsafe extern "system" fn bind_buffer_memory2(
     let Some(d) = device_data_for(device) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
-        return ERR;
-    };
     let Some(next) = (unsafe {
-        t.next
+        d.track_next
             .get::<vk::PFN_vkBindBufferMemory2>(Fn::BindBufferMemory2)
     }) else {
         return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(device, count, infos) };
     };
     unsafe { bind_buffers2(&d, device, next, t, count, infos) }
 }
@@ -538,14 +563,14 @@ pub unsafe extern "system" fn bind_buffer_memory2_khr(
     let Some(d) = device_data_for(device) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
-        return ERR;
-    };
     let Some(next) = (unsafe {
-        t.next
+        d.track_next
             .get::<vk::PFN_vkBindBufferMemory2>(Fn::BindBufferMemory2KHR)
     }) else {
         return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(device, count, infos) };
     };
     unsafe { bind_buffers2(&d, device, next, t, count, infos) }
 }
@@ -568,11 +593,11 @@ pub unsafe extern "system" fn create_image(
     let Some(d) = device_data_for(device) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
+    let Some(next) = (unsafe { d.track_next.get::<vk::PFN_vkCreateImage>(Fn::CreateImage) }) else {
         return ERR;
     };
-    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkCreateImage>(Fn::CreateImage) }) else {
-        return ERR;
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(device, info, alloc, out) };
     };
     let sparse_res = d.sparse.as_ref().and_then(|s| {
         guard_opt(|| unsafe { s.create_image(device, &d.fp, info, alloc, out) }).flatten()
@@ -607,8 +632,12 @@ pub unsafe extern "system" fn destroy_image(
     let Some(d) = device_data_for(device) else {
         return;
     };
-    let Some(t) = d.track.as_ref() else { return };
-    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkDestroyImage>(Fn::DestroyImage) }) else {
+    let Some(next) = (unsafe { d.track_next.get::<vk::PFN_vkDestroyImage>(Fn::DestroyImage) })
+    else {
+        return;
+    };
+    let Some(t) = d.track.as_ref() else {
+        unsafe { next(device, image, alloc) };
         return;
     };
     if let Some(s) = d.sparse.as_ref() {
@@ -633,12 +662,14 @@ pub unsafe extern "system" fn bind_image_memory(
     let Some(d) = device_data_for(device) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
+    let Some(next) = (unsafe {
+        d.track_next
+            .get::<vk::PFN_vkBindImageMemory>(Fn::BindImageMemory)
+    }) else {
         return ERR;
     };
-    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkBindImageMemory>(Fn::BindImageMemory) })
-    else {
-        return ERR;
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(device, image, memory, offset) };
     };
     let sparse_res = match (&d.sparse, &d.tier) {
         (Some(s), Some(tier)) => {
@@ -677,8 +708,21 @@ unsafe fn bind_images2(
         if let (Some(s), Some(tier)) = (&d.sparse, &d.tier) {
             for i in entries {
                 let r = if i.memory.as_raw() != 0 {
-                    s.bind_image(device, &d.fp, tier, i.image, i.memory, i.memory_offset)
-                        .unwrap_or_else(|| unsafe { next(device, 1, i) })
+                    if let Some(sr) = s.try_bind_sparse_image(i.image, i.memory) {
+                        sr
+                    } else if crate::sparse::resource::is_vmem(i.memory.as_raw()) {
+                        match s.materialize_for_image(device, &d.fp, tier, i.image, i.memory) {
+                            Ok(real) => {
+                                let mut patched = *i;
+                                patched.memory = real;
+                                // SAFETY: preserve `i.p_next` while replacing virtual handle.
+                                unsafe { next(device, 1, &patched) }
+                            }
+                            Err(e) => e,
+                        }
+                    } else {
+                        unsafe { next(device, 1, i) }
+                    }
                 } else {
                     unsafe { next(device, 1, i) }
                 };
@@ -718,14 +762,14 @@ pub unsafe extern "system" fn bind_image_memory2(
     let Some(d) = device_data_for(device) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
-        return ERR;
-    };
     let Some(next) = (unsafe {
-        t.next
+        d.track_next
             .get::<vk::PFN_vkBindImageMemory2>(Fn::BindImageMemory2)
     }) else {
         return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(device, count, infos) };
     };
     unsafe { bind_images2(&d, device, next, t, count, infos) }
 }
@@ -742,14 +786,14 @@ pub unsafe extern "system" fn bind_image_memory2_khr(
     let Some(d) = device_data_for(device) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
-        return ERR;
-    };
     let Some(next) = (unsafe {
-        t.next
+        d.track_next
             .get::<vk::PFN_vkBindImageMemory2>(Fn::BindImageMemory2KHR)
     }) else {
         return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(device, count, infos) };
     };
     unsafe { bind_images2(&d, device, next, t, count, infos) }
 }
@@ -820,7 +864,10 @@ unsafe fn register_template(
 ) {
     // SAFETY: valid create info and output handle after a successful call.
     unsafe {
-        if (*info).template_type != vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET {
+        let ty = (*info).template_type;
+        if ty != vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET
+            && ty != vk::DescriptorUpdateTemplateType::PUSH_DESCRIPTORS_KHR
+        {
             return;
         }
         let entries = slice(
@@ -851,34 +898,63 @@ hook!(destroy_descriptor_update_template, DestroyDescriptorUpdateTemplate, vk::P
 hook!(destroy_descriptor_update_template_khr, DestroyDescriptorUpdateTemplateKHR, vk::PFN_vkDestroyDescriptorUpdateTemplate,
     (device: vk::Device, template: vk::DescriptorUpdateTemplate, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_template(template.as_raw()); });
 
+unsafe fn template_target(e: &TemplateEntry, j: usize, data: *const c_void) -> Option<Ref> {
+    // SAFETY: the template describes where each descriptor lives in `data`.
+    unsafe {
+        let p = data.cast::<u8>().add(e.offset + j * e.stride);
+        match kind_of(vk::DescriptorType::from_raw(e.descriptor_type)) {
+            Kind::Image => nonnull(
+                p.cast::<vk::DescriptorImageInfo>()
+                    .read_unaligned()
+                    .image_view,
+                Ref::ImageView,
+            ),
+            Kind::Texel => nonnull(p.cast::<vk::BufferView>().read_unaligned(), Ref::BufferView),
+            Kind::Buffer => nonnull(
+                p.cast::<vk::DescriptorBufferInfo>().read_unaligned().buffer,
+                Ref::Buffer,
+            ),
+            Kind::None => None,
+        }
+    }
+}
+
 unsafe fn apply_template(t: &Track, set: u64, template: u64, data: *const c_void) {
     if data.is_null() {
         return;
     }
     for e in t.tracker.template_entries(template) {
+        if matches!(
+            kind_of(vk::DescriptorType::from_raw(e.descriptor_type)),
+            Kind::None
+        ) {
+            continue;
+        }
         for j in 0..e.count as usize {
-            // SAFETY: the template describes where each descriptor lives in `data`.
-            let target = unsafe {
-                let p = data.cast::<u8>().add(e.offset + j * e.stride);
-                match kind_of(vk::DescriptorType::from_raw(e.descriptor_type)) {
-                    Kind::Image => nonnull(
-                        p.cast::<vk::DescriptorImageInfo>()
-                            .read_unaligned()
-                            .image_view,
-                        Ref::ImageView,
-                    ),
-                    Kind::Texel => {
-                        nonnull(p.cast::<vk::BufferView>().read_unaligned(), Ref::BufferView)
-                    }
-                    Kind::Buffer => nonnull(
-                        p.cast::<vk::DescriptorBufferInfo>().read_unaligned().buffer,
-                        Ref::Buffer,
-                    ),
-                    Kind::None => continue,
-                }
-            };
+            // SAFETY: `template_target` validates offsets against caller-provided `data`.
+            let target = unsafe { template_target(&e, j, data) };
             t.tracker
                 .write_descriptor(set, e.binding, e.element + j as u32, target);
+        }
+    }
+}
+
+unsafe fn apply_push_template(t: &Track, cmd: u64, template: u64, data: *const c_void) {
+    if data.is_null() {
+        return;
+    }
+    for e in t.tracker.template_entries(template) {
+        if matches!(
+            kind_of(vk::DescriptorType::from_raw(e.descriptor_type)),
+            Kind::None
+        ) {
+            continue;
+        }
+        for j in 0..e.count as usize {
+            // SAFETY: `template_target` validates offsets against caller-provided `data`.
+            if let Some(target) = unsafe { template_target(&e, j, data) } {
+                t.tracker.cmd_ref(cmd, target);
+            }
         }
     }
 }
@@ -950,9 +1026,18 @@ unsafe fn bind_sets(t: &Track, c: u64, sets: *const vk::DescriptorSet, n: u32) {
 cmd_hook!(cmd_bind_descriptor_sets, CmdBindDescriptorSets, vk::PFN_vkCmdBindDescriptorSets,
     (bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, n: u32, sets: *const vk::DescriptorSet, dn: u32, dyn_offsets: *const u32),
     |t, c| { unsafe { bind_sets(t, c, sets, n) } });
+cmd_hook!(cmd_push_descriptor_set, CmdPushDescriptorSet, vk::PFN_vkCmdPushDescriptorSetKHR,
+    (bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, wc: u32, writes: *const vk::WriteDescriptorSet<'_>),
+    |t, c| { unsafe { for w in slice(writes, wc) { for r in write_targets(w).into_iter().flatten() { t.tracker.cmd_ref(c, r); } } } });
 cmd_hook!(cmd_push_descriptor_set_khr, CmdPushDescriptorSetKHR, vk::PFN_vkCmdPushDescriptorSetKHR,
     (bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, wc: u32, writes: *const vk::WriteDescriptorSet<'_>),
     |t, c| { unsafe { for w in slice(writes, wc) { for r in write_targets(w).into_iter().flatten() { t.tracker.cmd_ref(c, r); } } } });
+cmd_hook!(cmd_push_descriptor_set_with_template, CmdPushDescriptorSetWithTemplate, vk::PFN_vkCmdPushDescriptorSetWithTemplateKHR,
+    (template: vk::DescriptorUpdateTemplate, layout: vk::PipelineLayout, set: u32, data: *const c_void),
+    |t, c| { unsafe { apply_push_template(t, c, template.as_raw(), data) } });
+cmd_hook!(cmd_push_descriptor_set_with_template_khr, CmdPushDescriptorSetWithTemplateKHR, vk::PFN_vkCmdPushDescriptorSetWithTemplateKHR,
+    (template: vk::DescriptorUpdateTemplate, layout: vk::PipelineLayout, set: u32, data: *const c_void),
+    |t, c| { unsafe { apply_push_template(t, c, template.as_raw(), data) } });
 
 unsafe fn bind_vertex(t: &Track, c: u64, buffers: *const vk::Buffer, n: u32) {
     // SAFETY: `n` valid buffers.
@@ -1091,7 +1176,13 @@ cmd_hook!(cmd_dispatch_indirect, CmdDispatchIndirect, vk::PFN_vkCmdDispatchIndir
 cmd_hook!(cmd_draw_indirect_count, CmdDrawIndirectCount, vk::PFN_vkCmdDrawIndirectCount,
     (buffer: vk::Buffer, offset: vk::DeviceSize, cbuf: vk::Buffer, coff: vk::DeviceSize, max: u32, stride: u32),
     |t, c| { buf!(t, c, buffer); buf!(t, c, cbuf); });
+cmd_hook!(cmd_draw_indirect_count_khr, CmdDrawIndirectCountKHR, vk::PFN_vkCmdDrawIndirectCount,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, cbuf: vk::Buffer, coff: vk::DeviceSize, max: u32, stride: u32),
+    |t, c| { buf!(t, c, buffer); buf!(t, c, cbuf); });
 cmd_hook!(cmd_draw_indexed_indirect_count, CmdDrawIndexedIndirectCount, vk::PFN_vkCmdDrawIndexedIndirectCount,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, cbuf: vk::Buffer, coff: vk::DeviceSize, max: u32, stride: u32),
+    |t, c| { buf!(t, c, buffer); buf!(t, c, cbuf); });
+cmd_hook!(cmd_draw_indexed_indirect_count_khr, CmdDrawIndexedIndirectCountKHR, vk::PFN_vkCmdDrawIndexedIndirectCount,
     (buffer: vk::Buffer, offset: vk::DeviceSize, cbuf: vk::Buffer, coff: vk::DeviceSize, max: u32, stride: u32),
     |t, c| { buf!(t, c, buffer); buf!(t, c, cbuf); });
 
@@ -1201,11 +1292,11 @@ pub unsafe extern "system" fn queue_submit(
     let Some(d) = device_data_for(queue) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
+    let Some(next) = (unsafe { d.track_next.get::<vk::PFN_vkQueueSubmit>(Fn::QueueSubmit) }) else {
         return ERR;
     };
-    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkQueueSubmit>(Fn::QueueSubmit) }) else {
-        return ERR;
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(queue, n, submits, fence) };
     };
     if let Some(sparse) = d.sparse.as_ref() {
         let start = Instant::now();
@@ -1266,11 +1357,11 @@ unsafe fn handle_submit2(
     let Some(d) = device_data_for(queue) else {
         return ERR;
     };
-    let Some(t) = d.track.as_ref() else {
+    let Some(next) = (unsafe { d.track_next.get::<vk::PFN_vkQueueSubmit2>(variant) }) else {
         return ERR;
     };
-    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkQueueSubmit2>(variant) }) else {
-        return ERR;
+    let Some(t) = d.track.as_ref() else {
+        return unsafe { next(queue, n, submits, fence) };
     };
     if let Some(sparse) = d.sparse.as_ref() {
         let start = Instant::now();
@@ -1361,7 +1452,10 @@ table! {
     ResetCommandPool => "vkResetCommandPool" => reset_command_pool,
     DestroyCommandPool => "vkDestroyCommandPool" => destroy_command_pool,
     CmdBindDescriptorSets => "vkCmdBindDescriptorSets" => cmd_bind_descriptor_sets,
+    CmdPushDescriptorSet => "vkCmdPushDescriptorSet" => cmd_push_descriptor_set,
     CmdPushDescriptorSetKHR => "vkCmdPushDescriptorSetKHR" => cmd_push_descriptor_set_khr,
+    CmdPushDescriptorSetWithTemplate => "vkCmdPushDescriptorSetWithTemplate" => cmd_push_descriptor_set_with_template,
+    CmdPushDescriptorSetWithTemplateKHR => "vkCmdPushDescriptorSetWithTemplateKHR" => cmd_push_descriptor_set_with_template_khr,
     CmdBindVertexBuffers => "vkCmdBindVertexBuffers" => cmd_bind_vertex_buffers,
     CmdBindVertexBuffers2 => "vkCmdBindVertexBuffers2" => cmd_bind_vertex_buffers2,
     CmdBindIndexBuffer => "vkCmdBindIndexBuffer" => cmd_bind_index_buffer,
@@ -1391,7 +1485,9 @@ table! {
     CmdDrawIndexedIndirect => "vkCmdDrawIndexedIndirect" => cmd_draw_indexed_indirect,
     CmdDispatchIndirect => "vkCmdDispatchIndirect" => cmd_dispatch_indirect,
     CmdDrawIndirectCount => "vkCmdDrawIndirectCount" => cmd_draw_indirect_count,
+    CmdDrawIndirectCountKHR => "vkCmdDrawIndirectCountKHR" => cmd_draw_indirect_count_khr,
     CmdDrawIndexedIndirectCount => "vkCmdDrawIndexedIndirectCount" => cmd_draw_indexed_indirect_count,
+    CmdDrawIndexedIndirectCountKHR => "vkCmdDrawIndexedIndirectCountKHR" => cmd_draw_indexed_indirect_count_khr,
     CmdBeginRenderPass => "vkCmdBeginRenderPass" => cmd_begin_render_pass,
     CmdBeginRenderPass2 => "vkCmdBeginRenderPass2" => cmd_begin_render_pass2,
     CmdBeginRenderPass2KHR => "vkCmdBeginRenderPass2KHR" => cmd_begin_render_pass2_khr,
@@ -1408,3 +1504,59 @@ table! {
 
 #[allow(dead_code)]
 fn _assert_cstr(_: &CStr) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_descriptor_template_resolves_buffer_and_image_refs() {
+        let track = Track::new(None);
+        track.tracker.on_allocate(100, 4096, false);
+        track.tracker.on_allocate(200, 4096, false);
+        track.tracker.create_buffer(10, 0x80, false);
+        track.tracker.bind_buffer(10, 100);
+        track.tracker.create_image(20, 0x4, false);
+        track.tracker.bind_image(20, 200);
+        track.tracker.create_view(30, Ref::Image(20));
+        track.tracker.alloc_cmds(1, &[50]);
+
+        #[repr(C)]
+        struct PushData {
+            buf: vk::DescriptorBufferInfo,
+            img: vk::DescriptorImageInfo,
+        }
+        let entries = vec![
+            TemplateEntry {
+                binding: 0,
+                element: 0,
+                count: 1,
+                descriptor_type: vk::DescriptorType::STORAGE_BUFFER.as_raw(),
+                offset: 0,
+                stride: std::mem::size_of::<vk::DescriptorBufferInfo>(),
+            },
+            TemplateEntry {
+                binding: 1,
+                element: 0,
+                count: 1,
+                descriptor_type: vk::DescriptorType::SAMPLED_IMAGE.as_raw(),
+                offset: std::mem::size_of::<vk::DescriptorBufferInfo>(),
+                stride: std::mem::size_of::<vk::DescriptorImageInfo>(),
+            },
+        ];
+        track.tracker.create_template(77, entries);
+        let payload = PushData {
+            buf: vk::DescriptorBufferInfo::default()
+                .buffer(vk::Buffer::from_raw(10))
+                .range(4096),
+            img: vk::DescriptorImageInfo::default().image_view(vk::ImageView::from_raw(30)),
+        };
+        // SAFETY: `payload` matches `entries`.
+        unsafe { apply_push_template(&track, 50, 77, std::ptr::from_ref(&payload).cast()) };
+        let access = track.tracker.submit(&[50]);
+        assert_eq!(access.buffers, vec![10]);
+        assert_eq!(access.images, vec![20]);
+        let mems: Vec<u64> = access.memories.iter().map(|m| m.handle).collect();
+        assert_eq!(mems, vec![100, 200]);
+    }
+}

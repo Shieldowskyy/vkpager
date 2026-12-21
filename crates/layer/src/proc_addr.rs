@@ -76,7 +76,18 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(
         let key = unsafe { ffi::dispatch_key(vk::Handle::as_raw(instance) as usize) };
         let data = registry::instance(key)?;
         // SAFETY: forwarding to the next layer.
-        unsafe { (data.next_get_instance_proc_addr)(instance, name) }
+        let downstream = unsafe { (data.next_get_instance_proc_addr)(instance, name) };
+        if downstream.is_some() {
+            // Wine/Proton and some engines resolve device commands through
+            // vkGetInstanceProcAddr; intercept only when downstream supports them.
+            if let Some(f) = crate::memory::instance_device_hook(cname.to_bytes()) {
+                return Some(f);
+            }
+            if let Some(f) = crate::track::instance_device_hook(cname.to_bytes()) {
+                return Some(f);
+            }
+        }
+        downstream
     })
 }
 

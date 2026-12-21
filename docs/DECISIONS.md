@@ -84,3 +84,8 @@ Format: date, decision, alternatives considered, reason.
 ## 2026-12-21: Watchdog circuit breaker and built-in compositor guard
 - Decision: `gpu_serial` (Lock 0) serializes `Migrator`'s command buffers across bounded `vkWaitSemaphores` calls outside `state`/`submit_gate`. On timeout or `VK_ERROR_DEVICE_LOST`, the watchdog trips permanently for that device and leaves in-flight command buffers untouched. Compositors are bypassed by default unless listed in `VKPAGER_ALLOW_APPS`.
 - Reason: fail open takes priority; a stuck migration must never hang or corrupt the desktop.
+
+## 2026-12-22: DXVK / VKD3D-Proton compatibility surface (M8)
+- Decision: allow `VkImageFormatListCreateInfo` in sparse 2D image `pNext` chains and `VkMemoryAllocateFlagsInfo` (`deviceMask == 0`, only `DEVICE_ADDRESS`) in `vmem` / redirectable allocations; hook `VK_KHR_maintenance4`, `VK_EXT_pageable_device_local_memory`, `VK_KHR_map_memory2`, and `vkGetDeviceMemoryOpaqueCaptureAddress(KHR)`; resolve device hooks via `vkGetInstanceProcAddr` when downstream supports them; skip sparse augmentation on UMA devices; conservatively synchronize all live sparse resources when `VK_EXT_descriptor_buffer` is enabled.
+- Alternatives: keep strict `p_next.is_null()` (rejected nearly all DXVK/VKD3D-Proton typeless textures and heaps); ignore `VK_EXT_descriptor_buffer` (risks races with bindless descriptor-buffer reads).
+- Reason: validated with real GE-Proton11-17 DXVK (40 MiB migrated) and VKD3D-Proton (69.9 MiB migrated), plus multi-device and RTX 3060 Ti + `llvmpipe` multi-GPU coexistence.

@@ -23,7 +23,18 @@ pub struct NextFns {
     pub buffer_requirements2_khr: Option<vk::PFN_vkGetBufferMemoryRequirements2>,
     pub image_requirements2: Option<vk::PFN_vkGetImageMemoryRequirements2>,
     pub image_requirements2_khr: Option<vk::PFN_vkGetImageMemoryRequirements2>,
+    pub device_buffer_requirements: Option<vk::PFN_vkGetDeviceBufferMemoryRequirements>,
+    pub device_buffer_requirements_khr: Option<vk::PFN_vkGetDeviceBufferMemoryRequirements>,
+    pub device_image_requirements: Option<vk::PFN_vkGetDeviceImageMemoryRequirements>,
+    pub device_image_requirements_khr: Option<vk::PFN_vkGetDeviceImageMemoryRequirements>,
     pub get_device_queue2: Option<vk::PFN_vkGetDeviceQueue2>,
+    pub set_device_memory_priority: Option<vk::PFN_vkSetDeviceMemoryPriorityEXT>,
+    pub map_memory2: Option<vk::PFN_vkMapMemory2KHR>,
+    pub map_memory2_khr: Option<vk::PFN_vkMapMemory2KHR>,
+    pub unmap_memory2: Option<vk::PFN_vkUnmapMemory2KHR>,
+    pub unmap_memory2_khr: Option<vk::PFN_vkUnmapMemory2KHR>,
+    pub opaque_capture_address: Option<vk::PFN_vkGetDeviceMemoryOpaqueCaptureAddress>,
+    pub opaque_capture_address_khr: Option<vk::PFN_vkGetDeviceMemoryOpaqueCaptureAddress>,
     pub set_debug_utils_object_name: Option<vk::PFN_vkSetDebugUtilsObjectNameEXT>,
     pub set_debug_utils_object_tag: Option<vk::PFN_vkSetDebugUtilsObjectTagEXT>,
 }
@@ -36,6 +47,9 @@ pub struct DeviceData {
     pub sparse: Option<std::sync::Arc<crate::sparse::SparseEngine>>,
     /// Resource/usage tracking; present exactly when `tier` is.
     pub track: Option<crate::track::Track>,
+    /// Next-layer entry points for tracking hooks (always populated so
+    /// pass-through devices forward cleanly when resolved via `vkGetInstanceProcAddr`).
+    pub track_next: crate::track::NextTable,
     /// Entry points of the next layer that our hooks forward to.
     pub next: NextFns,
     pub fp: ash::DeviceFnV1_0,
