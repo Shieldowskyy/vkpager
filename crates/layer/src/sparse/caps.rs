@@ -194,7 +194,7 @@ pub fn detect(
     pd: vk::PhysicalDevice,
     app_queues: &AppQueueCounts,
 ) -> Option<SparseCaps> {
-    if !cfg.mode.uses_sparse() {
+    if !cfg.mode.uses_sparse() || !crate::memory::is_app_allowed(cfg, instance) {
         return None;
     }
     if instance.api_version < vk::API_VERSION_1_1 {

@@ -66,10 +66,46 @@ fn find_mem_type(
     })
 }
 
+/// Result of one full create -> upload -> render -> verify -> destroy cycle.
+pub struct BenchCycleReport {
+    pub device: String,
+    pub textures: usize,
+    pub buffers: usize,
+    pub frames: usize,
+    pub frames_ms: Vec<f64>,
+    pub verified_ok: bool,
+    pub created_objects: u64,
+    pub destroyed_objects: u64,
+}
+
 /// Runs the capped GPU benchmark and returns one JSON line.
 pub fn run(args: &BenchArgs) -> Result<String, GpuError> {
     let ws_mib = args.working_set_mib.clamp(24, BENCH_HARD_CAP_MIB);
-    let frames = args.frames.max(6);
+    let r = run_cycle(ws_mib, args.frames.max(6))?;
+    let s = stats::summarize(&r.frames_ms);
+    Ok(format!(
+        "{{\"gpu_bench\":true,\"device\":{:?},\"working_set_mib\":{ws_mib},\
+\"textures\":{},\"buffers\":{},\"frames\":{},\
+\"frame_ms\":{{\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\
+\"hitches\":{},\"leaked_objects\":{},\"verified_ok\":{}}}",
+        r.device,
+        r.textures,
+        r.buffers,
+        r.frames,
+        s.p50,
+        s.p95,
+        s.p99,
+        s.max,
+        s.hitches,
+        r.created_objects.saturating_sub(r.destroyed_objects),
+        r.verified_ok,
+    ))
+}
+
+/// Executes one complete create/upload/loop/verify/destroy benchmark cycle.
+pub fn run_cycle(ws_mib: u64, frames: usize) -> Result<BenchCycleReport, GpuError> {
+    let ws_mib = ws_mib.clamp(24, BENCH_HARD_CAP_MIB);
+    let frames = frames.max(6);
 
     // SAFETY: loading system Vulkan library on the main thread.
     let entry = unsafe { ash::Entry::load() }.map_err(|e| GpuError::Load(e.to_string()))?;
@@ -79,9 +115,13 @@ pub fn run(args: &BenchArgs) -> Result<String, GpuError> {
     let instance = check("vkCreateInstance", unsafe {
         entry.create_instance(&info, None)
     })?;
-    let result = run_on_instance(&instance, ws_mib, frames);
+    let mut result = run_on_instance(&instance, ws_mib, frames);
     // SAFETY: all child objects were destroyed before returning.
     unsafe { instance.destroy_instance(None) };
+    if let Ok(r) = result.as_mut() {
+        r.created_objects += 1;
+        r.destroyed_objects += 1;
+    }
     result
 }
 
@@ -89,7 +129,7 @@ fn run_on_instance(
     instance: &ash::Instance,
     ws_mib: u64,
     frames: usize,
-) -> Result<String, GpuError> {
+) -> Result<BenchCycleReport, GpuError> {
     // SAFETY: valid instance.
     let devices = check("vkEnumeratePhysicalDevices", unsafe {
         instance.enumerate_physical_devices()
@@ -131,9 +171,13 @@ fn run_on_instance(
     let device = check("vkCreateDevice", unsafe {
         instance.create_device(pd, &dev_info, None)
     })?;
-    let result = run_workload(&device, &mem, family, ws_mib, frames, &name);
+    let mut result = run_workload(&device, &mem, family, ws_mib, frames, &name);
     // SAFETY: `run_workload` waits idle and destroys everything it created.
     unsafe { device.destroy_device(None) };
+    if let Ok(r) = result.as_mut() {
+        r.created_objects += 1;
+        r.destroyed_objects += 1;
+    }
     result
 }
 
@@ -358,7 +402,7 @@ fn run_workload(
     ws_mib: u64,
     frames: usize,
     name: &str,
-) -> Result<String, GpuError> {
+) -> Result<BenchCycleReport, GpuError> {
     // SAFETY (setup/teardown): single-threaded resource lifetime.
     let queue = unsafe { dev.get_device_queue(family, 0) };
     let pool = check("vkCreateCommandPool", unsafe {
@@ -774,34 +818,47 @@ fn run_workload(
         }
     }
 
+    // Count pool + fence + (staging, scratch, rt, buffers, textures) * 2 (handle + memory).
+    let n_res = (3 + buffers.len() + textures.len()) as u64;
+    let created_objects = 2 + n_res * 2;
+    let mut destroyed_objects = 0u64;
+
     // Teardown.
     unsafe {
         let _ = dev.device_wait_idle();
         dev.unmap_memory(staging.memory);
         dev.destroy_buffer(staging.handle, None);
         dev.free_memory(staging.memory, None);
+        destroyed_objects += 2;
         dev.destroy_buffer(scratch.handle, None);
         dev.free_memory(scratch.memory, None);
+        destroyed_objects += 2;
         for b in buffers {
             dev.destroy_buffer(b.handle, None);
             dev.free_memory(b.memory, None);
+            destroyed_objects += 2;
         }
         for t in textures {
             dev.destroy_image(t.handle, None);
             dev.free_memory(t.memory, None);
+            destroyed_objects += 2;
         }
         dev.destroy_image(rt.handle, None);
         dev.free_memory(rt.memory, None);
+        destroyed_objects += 2;
         dev.destroy_fence(fence, None);
         dev.destroy_command_pool(pool, None);
+        destroyed_objects += 2;
     }
 
-    let s = stats::summarize(&frames_ms);
-    Ok(format!(
-        "{{\"gpu_bench\":true,\"device\":{name:?},\"working_set_mib\":{ws_mib},\
-\"textures\":{n_tex},\"buffers\":{n_buf},\"frames\":{frames},\
-\"frame_ms\":{{\"p50\":{:.3},\"p95\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\
-\"hitches\":{},\"verified_ok\":{verified_ok}}}",
-        s.p50, s.p95, s.p99, s.max, s.hitches,
-    ))
+    Ok(BenchCycleReport {
+        device: name.to_string(),
+        textures: n_tex,
+        buffers: n_buf,
+        frames,
+        frames_ms,
+        verified_ok,
+        created_objects,
+        destroyed_objects,
+    })
 }

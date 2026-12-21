@@ -481,6 +481,61 @@ impl SlabArena {
         )
     }
 
+    /// Total bytes backed by allocated VRAM slabs.
+    #[must_use]
+    pub fn vram_allocated_bytes(&self) -> u64 {
+        self.vram.slabs.iter().filter(|s| s.is_some()).count() as u64 * SLAB_SIZE
+    }
+
+    /// Frees upper empty VRAM slabs whose pages are free in `tiering` and no
+    /// longer referenced by pending GPU work. Returns how many slabs were freed.
+    ///
+    /// # Safety
+    /// `device` and `fp` must be valid.
+    pub unsafe fn reclaim_empty_vram_slabs(
+        &mut self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tiering: &vkpager_core::Tiering,
+        target_max_slabs: usize,
+        cur_app: u64,
+        cur_mig: u64,
+    ) -> usize {
+        let mut live = self.vram.slabs.iter().filter(|s| s.is_some()).count();
+        let mut freed = 0usize;
+        for idx in (0..self.vram.slabs.len()).rev() {
+            if live <= target_max_slabs {
+                break;
+            }
+            if self.vram.slabs[idx].is_none() {
+                continue;
+            }
+            let start = (idx as u32).saturating_mul(PAGES_PER_SLAB);
+            if !tiering.is_range_free(PoolId::Vram, start, PAGES_PER_SLAB) {
+                continue;
+            }
+            let gpu_idle = (start..start.saturating_add(PAGES_PER_SLAB)).all(|p| {
+                let b = self.vram.busy_of(p);
+                b.app_serial <= cur_app && b.mig_serial <= cur_mig
+            });
+            if !gpu_idle {
+                continue;
+            }
+            if let Some(slab) = self.vram.slabs[idx].take() {
+                // SAFETY: all pages in this slab are unmapped and idle on GPU.
+                unsafe {
+                    if let Some(buf) = slab.copy_buffer {
+                        (fp.destroy_buffer)(device, buf, std::ptr::null());
+                    }
+                    (fp.free_memory)(device, slab.memory, std::ptr::null());
+                }
+                live -= 1;
+                freed += 1;
+            }
+        }
+        freed
+    }
+
     /// Destroys all slab buffers and memories.
     ///
     /// # Safety

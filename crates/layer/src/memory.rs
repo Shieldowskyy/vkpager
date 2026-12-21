@@ -17,36 +17,59 @@ use crate::{config, platform};
 const MEMORY_PRIORITY_ALLOCATE_INFO_EXT: vk::StructureType =
     vk::StructureType::from_raw(1_000_238_001);
 
-/// Builds the tiering state for a new device, or `None` to pass through.
-pub fn build_tier(instance: &InstanceData, physical_device: vk::PhysicalDevice) -> Option<Tier> {
-    let cfg = config::get();
-    if !cfg.mode.uses_tiering() {
-        return None;
-    }
-    // SAFETY: `physical_device` was just used to create a device.
-    let props = unsafe {
-        instance
-            .instance
-            .get_physical_device_memory_properties(physical_device)
-    };
-    let budgets = heap_budgets(instance, physical_device);
-    let tier = Tier::plan(cfg, &props, &budgets, platform::total_ram_bytes());
-    match &tier {
-        Some(t) => log::info!(
-            "tier mode active; spilling to host memory type {}",
-            t.fallback_type()
-        ),
-        None => log::info!("tier mode requested but not applicable; passing through"),
-    }
-    tier
+/// Live `VK_EXT_memory_budget` query handle, safe to share with the worker thread.
+#[derive(Clone, Copy)]
+pub struct BudgetProber {
+    pd: vk::PhysicalDevice,
+    get_props2: vk::PFN_vkGetPhysicalDeviceMemoryProperties2,
 }
 
-/// Reads `VK_EXT_memory_budget` heap budgets; empty when unavailable.
-fn heap_budgets(instance: &InstanceData, pd: vk::PhysicalDevice) -> Vec<u64> {
+// SAFETY: `vkGetPhysicalDeviceMemoryProperties2` is a read-only physical-device query.
+unsafe impl Send for BudgetProber {}
+// SAFETY: thread-safe read-only query.
+unsafe impl Sync for BudgetProber {}
+
+impl BudgetProber {
+    /// Samples `(heap_budget, heap_usage)` for every memory heap.
+    #[must_use]
+    pub fn sample(&self) -> Vec<(u64, u64)> {
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        // SAFETY: `VK_EXT_memory_budget` support was verified at creation.
+        unsafe { (self.get_props2)(self.pd, &mut props2) };
+        budget
+            .heap_budget
+            .iter()
+            .copied()
+            .zip(budget.heap_usage.iter().copied())
+            .collect()
+    }
+}
+
+/// Checks kill switch, built-in compositor list, and allow/deny env patterns.
+pub fn is_app_allowed(cfg: &config::LayerConfig, instance: &InstanceData) -> bool {
+    let mut candidates = platform::process_names();
+    if let Some(name) = &instance.app_name {
+        if !candidates.contains(name) {
+            candidates.push(name.clone());
+        }
+    }
+    let allowed = crate::safety::AppFilter::is_allowed(cfg, &candidates);
+    if !allowed {
+        log::info!("application {candidates:?} bypassed by allow/deny policy or kill switch");
+    }
+    allowed
+}
+
+/// Creates a `BudgetProber` when `VK_EXT_memory_budget` is available on Vulkan 1.1+.
+pub fn create_budget_prober(
+    instance: &InstanceData,
+    pd: vk::PhysicalDevice,
+) -> Option<BudgetProber> {
     let major = vk::api_version_major(instance.api_version);
     let minor = vk::api_version_minor(instance.api_version);
     if major < 1 || (major == 1 && minor < 1) {
-        return Vec::new();
+        return None;
     }
     // SAFETY: valid instance and physical device.
     let supported = unsafe { instance.instance.enumerate_device_extension_properties(pd) }
@@ -57,7 +80,7 @@ fn heap_budgets(instance: &InstanceData, pd: vk::PhysicalDevice) -> Vec<u64> {
             })
         });
     if !supported {
-        return Vec::new();
+        return None;
     }
     // SAFETY: querying an instance function by name through the next layer.
     let f = unsafe {
@@ -67,13 +90,39 @@ fn heap_budgets(instance: &InstanceData, pd: vk::PhysicalDevice) -> Vec<u64> {
         )
     };
     // SAFETY: a non-null result has the documented signature.
-    let f: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2> = unsafe { std::mem::transmute(f) };
-    let Some(f) = f else { return Vec::new() };
-    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
-    let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
-    // SAFETY: the extension is supported and the structure chain is valid.
-    unsafe { f(pd, &mut props2) };
-    budget.heap_budget.to_vec()
+    let get_props2: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2> = unsafe { cast_fn(f) };
+    get_props2.map(|get_props2| BudgetProber { pd, get_props2 })
+}
+
+/// Builds the tiering state for a new device, or `None` to pass through.
+pub fn build_tier(
+    instance: &InstanceData,
+    physical_device: vk::PhysicalDevice,
+) -> (Option<Tier>, Option<BudgetProber>) {
+    let cfg = config::get();
+    if !cfg.mode.uses_tiering() || !is_app_allowed(cfg, instance) {
+        return (None, None);
+    }
+    // SAFETY: `physical_device` was just used to create a device.
+    let props = unsafe {
+        instance
+            .instance
+            .get_physical_device_memory_properties(physical_device)
+    };
+    let prober = create_budget_prober(instance, physical_device);
+    let budgets: Vec<u64> = prober
+        .as_ref()
+        .map(|p| p.sample().into_iter().map(|(b, _)| b).collect())
+        .unwrap_or_default();
+    let tier = Tier::plan(cfg, &props, &budgets, platform::total_ram_bytes());
+    match &tier {
+        Some(t) => log::info!(
+            "tier mode active; spilling to host memory type {}",
+            t.fallback_type()
+        ),
+        None => log::info!("tier mode requested but not applicable; passing through"),
+    }
+    (tier, prober)
 }
 
 /// Reinterprets a loader function pointer as the concrete signature `T`.

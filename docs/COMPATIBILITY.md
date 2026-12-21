@@ -93,3 +93,21 @@ In `sparse` mode, all 6 non-sparse 4 MiB buffers spilled to host memory type 3,
 (10.4 us/submit), and teardown reported 0 live allocations / 0 leaked pages.
 In `cargo xtask gpu-tests` (`--frames 90`), `sparse` likewise completed with
 `p50=2.824 ms`, `p95=3.366 ms`, `p99=3.563 ms`, `hitches=0`, `verified_ok=true`.
+
+## Soak test and safety checks (M7, measured)
+
+RTX 3060 Ti, driver `620.85.02`, `VKPAGER_MODE=sparse VKPAGER_VRAM_LIMIT_MB=64`,
+96 MiB working set (full create -> upload -> 3-phase migrate -> bit-exact readback
+verify -> destroy per cycle):
+
+| run | cycles | total frames | elapsed | frame p50 / p95 / p99 / max (ms) | RSS start -> end | leaked | device_lost | verified |
+|-----|--------|--------------|---------|----------------------------------|------------------|--------|-------------|----------|
+| `gpu-tests` 4c | 4 | 120 | 2.17 s | 1.141 / 3.513 / 3.715 / 3.726 | 42,984 -> 44,508 KiB | 0 | 0 | yes |
+| `cargo xtask soak 90` | 130 | 11,700 | 90.07 s | 2.869 / 3.940 / 4.768 / 7.479 | 42,956 -> 45,232 KiB | 0 | 0 | yes |
+
+Additional checks:
+- Deterministic core churn soak (`long_soak_churn_no_leaks`, 10,000 submits with
+  oscillating VRAM limits): invariants intact, `(0, 0, 0)` after free.
+- `VKPAGER_DENY_APPS=vkpager-testapp` verified in `cargo xtask gpu-tests` to
+  bypass the layer cleanly.
+- Full 30-minute soak is available via `cargo xtask soak` (default 1800 s).

@@ -70,3 +70,26 @@ On the NVIDIA proprietary driver (`620.85.02`), sparse 2D `OPTIMAL` images
 support both VRAM (`memoryTypes[1]`) and host RAM (`memoryTypes[0]`), while
 sparse buffers report VRAM only (`memoryTypeBits = 0x2`). The layer therefore
 pages 2D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
+
+## Policy tuning and safety nets (M7)
+
+- **Dynamic budgets & headroom**: `BudgetProber` samples `VK_EXT_memory_budget`
+  at most every 500 ms (on `Tier::admit` in `tier` mode, on `vkpager-migrate` in
+  `sparse` mode). Per-heap limits use
+  `min(fraction * avail, avail - headroom)` where `avail` subtracts only
+  untracked in-process VRAM (`heapUsage - ourVramBytes`) to avoid self-usage
+  feedback loops. A 4 MiB hysteresis prevents thrashing.
+- **Watermarks & slab reclamation**: `core::PagePool` recycles the lowest free
+  page index first (`BTreeSet`), packing live pages into lower 16 MiB slabs.
+  `Tiering::rebalance` drains VRAM from above `high_watermark` (95%) down to
+  `low_watermark` (85%) and caps promotions at `high_watermark`. Upper empty
+  VRAM slabs whose pages are GPU-idle are freed back to the driver.
+- **App filter & kill switch (`safety.rs`)**: `VKPAGER_DISABLE=1|true`,
+  `VKPAGER_DENY_APPS`, `VKPAGER_ALLOW_APPS`, and a built-in compositor deny
+  list match executable basename, `argv[0]` (including Wine/Proton `\` paths),
+  and `VkApplicationInfo::pApplicationName`.
+- **Watchdog & device-lost circuit breaker**: strict lock order
+  `gpu_serial (0) -> state (1) -> submit_gate (2)`; timeline waits run outside
+  `state` and `submit_gate` with `VKPAGER_WATCHDOG_MS` timeout. Timeout or
+  `VK_ERROR_DEVICE_LOST` trips the watchdog permanently for the device and
+  avoids resetting potentially in-flight command buffers.

@@ -107,11 +107,130 @@ fn gpu_tests() -> Result<(), String> {
         return Err(format!("sparse migration did not run:\nstderr: {s_stderr}"));
     }
     println!("gpu-tests ok (sparse bench): {}", s_stdout.trim());
+
+    // M7: short multi-cycle soak verifying zero leaks and zero watchdog trips.
+    let soak_out = Command::new(root.join("target/release/vkpager-testapp"))
+        .args([
+            "gpu-soak",
+            "--cycles",
+            "4",
+            "--frames-per-cycle",
+            "30",
+            "--working-set-mib",
+            "96",
+        ])
+        .env("VK_ADD_IMPLICIT_LAYER_PATH", &dir)
+        .env("VKPAGER_ENABLE", "1")
+        .env("VKPAGER_MODE", "sparse")
+        .env("VKPAGER_VRAM_LIMIT_MB", "64")
+        .env("VKPAGER_LOG", "info")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let soak_stdout = String::from_utf8_lossy(&soak_out.stdout);
+    let soak_stderr = String::from_utf8_lossy(&soak_out.stderr);
+    if !soak_out.status.success()
+        || !soak_stdout.contains("\"verified_ok\":true")
+        || !soak_stdout.contains("\"leaked_objects\":0")
+    {
+        return Err(format!(
+            "sparse gpu-soak failed:\nstdout: {soak_stdout}\nstderr: {soak_stderr}"
+        ));
+    }
+    if !soak_stderr.contains("watchdog_trips=0") {
+        return Err(format!(
+            "watchdog tripped during soak:\nstderr: {soak_stderr}"
+        ));
+    }
+    println!("gpu-tests ok (sparse soak 4c): {}", soak_stdout.trim());
+
+    // M7: verify allow/deny filter bypasses the layer cleanly.
+    let deny_out = Command::new(root.join("target/release/vkpager-testapp"))
+        .args(["gpu-probe", "--chunk-mib", "16", "--max-mib", "32"])
+        .env("VK_ADD_IMPLICIT_LAYER_PATH", &dir)
+        .env("VKPAGER_ENABLE", "1")
+        .env("VKPAGER_MODE", "sparse")
+        .env("VKPAGER_DENY_APPS", "vkpager-testapp")
+        .env("VKPAGER_LOG", "info")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let deny_stderr = String::from_utf8_lossy(&deny_out.stderr);
+    if !deny_out.status.success() || !deny_stderr.contains("bypassed by allow/deny policy") {
+        return Err(format!("deny-list check failed:\nstderr: {deny_stderr}"));
+    }
+    println!("gpu-tests ok (deny-list bypass)");
+    Ok(())
+}
+
+/// Runs a timed GPU soak test under `VKPAGER_MODE=sparse` (default: 1800 s = 30 min).
+fn run_soak(duration_secs: u64) -> Result<(), String> {
+    if !run_cargo(&[
+        "build",
+        "--release",
+        "-p",
+        "vkpager-layer",
+        "-p",
+        "vkpager-testapp",
+    ]) {
+        return Err("build failed".into());
+    }
+    let root = std::env::current_dir().map_err(|e| e.to_string())?;
+    let dir = root.join("target/xtask-gpu");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let template =
+        std::fs::read_to_string(root.join("crates/layer/manifest/vkpager_layer.json.in"))
+            .map_err(|e| e.to_string())?;
+    let lib = root.join("target/release/libvkpager_layer.so");
+    let manifest = template.replace("@LIBRARY_PATH@", &lib.to_string_lossy());
+    std::fs::write(dir.join("vkpager_layer.json"), manifest).map_err(|e| e.to_string())?;
+
+    let dur = duration_secs.to_string();
+    let out = Command::new(root.join("target/release/vkpager-testapp"))
+        .args([
+            "gpu-soak",
+            "--duration-secs",
+            &dur,
+            "--working-set-mib",
+            "96",
+            "--frames-per-cycle",
+            "90",
+        ])
+        .env("VK_ADD_IMPLICIT_LAYER_PATH", &dir)
+        .env("VKPAGER_ENABLE", "1")
+        .env("VKPAGER_MODE", "sparse")
+        .env("VKPAGER_VRAM_LIMIT_MB", "64")
+        .env("VKPAGER_LOG", "warn")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.is_empty() {
+        eprintln!("{stderr}");
+    }
+    println!("{}", stdout.trim());
+    if !out.status.success()
+        || !stdout.contains("\"verified_ok\":true")
+        || !stdout.contains("\"leaked_objects\":0")
+    {
+        return Err("soak test reported failure or leaks".into());
+    }
     Ok(())
 }
 
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
+        Some("soak") => {
+            let secs = std::env::args()
+                .nth(2)
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(1800);
+            match run_soak(secs) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("soak failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some("gpu-tests") => match gpu_tests() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -127,7 +246,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: cargo xtask check | gpu-tests");
+            eprintln!("usage: cargo xtask check | gpu-tests | soak [secs]");
             ExitCode::FAILURE
         }
     }

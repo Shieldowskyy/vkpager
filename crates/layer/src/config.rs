@@ -32,6 +32,8 @@ impl Mode {
 /// Parsed configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerConfig {
+    /// Hard kill switch (`VKPAGER_DISABLE=1|true`).
+    pub disabled: bool,
     /// Operating mode.
     pub mode: Mode,
     /// Share of the VRAM budget the layer lets applications use.
@@ -44,6 +46,16 @@ pub struct LayerConfig {
     pub vram_limit_mb: Option<u64>,
     /// Minimum resource size eligible for sparse creation, in KiB (`VKPAGER_SPARSE_MIN_KB`).
     pub sparse_min_kb: u64,
+    /// Low VRAM watermark percentage (`VKPAGER_LOW_WATERMARK`, default 85).
+    pub low_watermark_pct: u8,
+    /// High VRAM watermark percentage (`VKPAGER_HIGH_WATERMARK`, default 95).
+    pub high_watermark_pct: u8,
+    /// Optional comma-separated allow-list of app/exe patterns (`VKPAGER_ALLOW_APPS`).
+    pub allow_apps: Vec<String>,
+    /// Comma-separated deny-list of app/exe patterns (`VKPAGER_DENY_APPS`).
+    pub deny_apps: Vec<String>,
+    /// Migration wait timeout in milliseconds (`VKPAGER_WATCHDOG_MS`, default 2000).
+    pub watchdog_ms: u64,
     /// File that receives the per-submit access trace (`VKPAGER_TRACE`).
     pub trace_path: Option<String>,
 }
@@ -51,12 +63,18 @@ pub struct LayerConfig {
 impl Default for LayerConfig {
     fn default() -> Self {
         Self {
+            disabled: false,
             mode: Mode::Passthrough,
             vram_fraction: 0.90,
             host_fraction: 0.20,
-            vram_headroom_mb: 0,
+            vram_headroom_mb: 256,
             vram_limit_mb: None,
             sparse_min_kb: 1024,
+            low_watermark_pct: 85,
+            high_watermark_pct: 95,
+            allow_apps: Vec::new(),
+            deny_apps: Vec::new(),
+            watchdog_ms: 2000,
             trace_path: None,
         }
     }
@@ -73,21 +91,50 @@ fn fraction(value: Option<String>, name: &str, default: f64) -> f64 {
     }
 }
 
+fn percentage(value: Option<String>, name: &str, default: u8) -> u8 {
+    let Some(raw) = value else { return default };
+    match raw.parse::<u8>() {
+        Ok(v) if (1..=100).contains(&v) => v,
+        _ => {
+            log::warn!("ignoring invalid {name}={raw:?}; using {default}");
+            default
+        }
+    }
+}
+
+fn csv_list(value: Option<String>) -> Vec<String> {
+    value
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl LayerConfig {
     /// Builds a config from a variable lookup. Invalid values fall back to
     /// defaults: a typo must never break the host application.
     #[must_use]
     pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> Self {
         let d = Self::default();
-        let mode = match get("VKPAGER_MODE").as_deref() {
-            None => d.mode,
-            Some("off") => Mode::Off,
-            Some("passthrough") => Mode::Passthrough,
-            Some("tier") => Mode::Tier,
-            Some("sparse") => Mode::Sparse,
-            Some(other) => {
-                log::warn!("ignoring invalid VKPAGER_MODE={other:?}; using passthrough");
-                d.mode
+        let disabled =
+            get("VKPAGER_DISABLE").is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let mode = if disabled {
+            Mode::Off
+        } else {
+            match get("VKPAGER_MODE").as_deref() {
+                None => d.mode,
+                Some("off") => Mode::Off,
+                Some("passthrough") => Mode::Passthrough,
+                Some("tier") => Mode::Tier,
+                Some("sparse") => Mode::Sparse,
+                Some(other) => {
+                    log::warn!("ignoring invalid VKPAGER_MODE={other:?}; using passthrough");
+                    d.mode
+                }
             }
         };
         let headroom = get("VKPAGER_VRAM_HEADROOM_MB").map_or(d.vram_headroom_mb, |raw| {
@@ -114,7 +161,35 @@ impl LayerConfig {
                     d.sparse_min_kb
                 }
             });
+        let high_watermark_pct = percentage(
+            get("VKPAGER_HIGH_WATERMARK"),
+            "VKPAGER_HIGH_WATERMARK",
+            d.high_watermark_pct,
+        );
+        let mut low_watermark_pct = percentage(
+            get("VKPAGER_LOW_WATERMARK"),
+            "VKPAGER_LOW_WATERMARK",
+            d.low_watermark_pct,
+        );
+        if low_watermark_pct > high_watermark_pct {
+            log::warn!(
+                "VKPAGER_LOW_WATERMARK ({low_watermark_pct}) > VKPAGER_HIGH_WATERMARK ({high_watermark_pct}); clamping"
+            );
+            low_watermark_pct = high_watermark_pct;
+        }
+        let watchdog_ms =
+            get("VKPAGER_WATCHDOG_MS").map_or(d.watchdog_ms, |raw| match raw.parse::<u64>() {
+                Ok(v) if v >= 10 => v,
+                _ => {
+                    log::warn!(
+                        "ignoring invalid VKPAGER_WATCHDOG_MS={raw:?}; using {}",
+                        d.watchdog_ms
+                    );
+                    d.watchdog_ms
+                }
+            });
         Self {
+            disabled,
             mode,
             vram_fraction: fraction(
                 get("VKPAGER_VRAM_FRACTION"),
@@ -129,6 +204,11 @@ impl LayerConfig {
             vram_headroom_mb: headroom,
             vram_limit_mb,
             sparse_min_kb,
+            low_watermark_pct,
+            high_watermark_pct,
+            allow_apps: csv_list(get("VKPAGER_ALLOW_APPS")),
+            deny_apps: csv_list(get("VKPAGER_DENY_APPS")),
+            watchdog_ms,
             trace_path: get("VKPAGER_TRACE").filter(|p| !p.is_empty()),
         }
     }
@@ -166,7 +246,13 @@ mod tests {
             ("VKPAGER_VRAM_HEADROOM_MB", "512"),
             ("VKPAGER_VRAM_LIMIT_MB", "64"),
             ("VKPAGER_SPARSE_MIN_KB", "256"),
+            ("VKPAGER_LOW_WATERMARK", "70"),
+            ("VKPAGER_HIGH_WATERMARK", "90"),
+            ("VKPAGER_ALLOW_APPS", "vkcube, *.exe "),
+            ("VKPAGER_DENY_APPS", "badapp"),
+            ("VKPAGER_WATCHDOG_MS", "500"),
         ]);
+        assert!(!c.disabled);
         assert_eq!(c.mode, Mode::Sparse);
         assert!(c.mode.uses_sparse());
         assert!(c.mode.uses_tiering());
@@ -174,6 +260,11 @@ mod tests {
         assert_eq!(c.vram_headroom_mb, 512);
         assert_eq!(c.vram_limit_mb, Some(64));
         assert_eq!(c.sparse_min_kb, 256);
+        assert_eq!(c.low_watermark_pct, 70);
+        assert_eq!(c.high_watermark_pct, 90);
+        assert_eq!(c.allow_apps, vec!["vkcube", "*.exe"]);
+        assert_eq!(c.deny_apps, vec!["badapp"]);
+        assert_eq!(c.watchdog_ms, 500);
     }
 
     #[test]
@@ -184,7 +275,22 @@ mod tests {
             ("VKPAGER_HOST_FRACTION", "abc"),
             ("VKPAGER_VRAM_LIMIT_MB", "0"),
             ("VKPAGER_SPARSE_MIN_KB", "16"),
+            ("VKPAGER_LOW_WATERMARK", "0"),
+            ("VKPAGER_HIGH_WATERMARK", "200"),
+            ("VKPAGER_WATCHDOG_MS", "1"),
         ]);
         assert_eq!(c, LayerConfig::default());
+    }
+
+    #[test]
+    fn disable_kill_switch_and_watermark_clamp() {
+        let c = cfg(&[("VKPAGER_DISABLE", "1"), ("VKPAGER_MODE", "sparse")]);
+        assert!(c.disabled);
+        assert_eq!(c.mode, Mode::Off);
+        let w = cfg(&[
+            ("VKPAGER_LOW_WATERMARK", "98"),
+            ("VKPAGER_HIGH_WATERMARK", "80"),
+        ]);
+        assert_eq!((w.low_watermark_pct, w.high_watermark_pct), (80, 80));
     }
 }

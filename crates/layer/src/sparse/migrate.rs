@@ -279,8 +279,9 @@ impl Migrator {
         val
     }
 
-    /// Waits on the CPU until `sem >= value` (must be called WITHOUT holding locks).
-    pub fn wait_counter(&self, sem: vk::Semaphore, value: u64) -> vk::Result {
+    /// Waits on the CPU until `sem >= value` or `timeout_ns` elapses.
+    /// Must be called WITHOUT holding `state` or `submit_gate`.
+    pub fn wait_counter(&self, sem: vk::Semaphore, value: u64, timeout_ns: u64) -> vk::Result {
         if value == 0 {
             return vk::Result::SUCCESS;
         }
@@ -289,8 +290,8 @@ impl Migrator {
         let info = vk::SemaphoreWaitInfo::default()
             .semaphores(&sems)
             .values(&vals);
-        // SAFETY: `sem` is a valid timeline semaphore; caller holds no locks.
-        unsafe { (self.tl.wait_semaphores)(self.device, &info, u64::MAX) }
+        // SAFETY: `sem` is a valid timeline semaphore; caller holds no data locks.
+        unsafe { (self.tl.wait_semaphores)(self.device, &info, timeout_ns) }
     }
 
     /// Destroys all owned Vulkan objects.

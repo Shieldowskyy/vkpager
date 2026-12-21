@@ -75,6 +75,7 @@ unsafe fn try_create(
                 instance,
                 next_get_instance_proc_addr: next_gipa,
                 api_version: requested_api_version(info),
+                app_name: requested_app_name(info),
             },
         );
     }
@@ -110,5 +111,21 @@ unsafe fn requested_api_version(info: *const vk::InstanceCreateInfo<'_>) -> u32 
             .p_application_info
             .as_ref()
             .map_or(vk::API_VERSION_1_0, |a| a.api_version)
+    }
+}
+
+/// Optional application name from `VkApplicationInfo::pApplicationName`.
+unsafe fn requested_app_name(info: *const vk::InstanceCreateInfo<'_>) -> Option<String> {
+    // SAFETY: `info` is valid; application info and C string are null or valid.
+    unsafe {
+        let app = (*info).p_application_info.as_ref()?;
+        if app.p_application_name.is_null() {
+            return None;
+        }
+        std::ffi::CStr::from_ptr(app.p_application_name)
+            .to_str()
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
     }
 }

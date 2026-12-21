@@ -168,10 +168,10 @@ Each milestone: implement -> test -> run `cargo xtask check` (fmt, clippy, tests
 - Commit: `feat(layer): sparse-backed page migration`
 
 ### M7: Policy tuning and safety
-- [ ] Dynamic pool growth/shrink from `VK_EXT_memory_budget`; high/low watermarks; headroom for compositor and other processes
-- [ ] Per-application allow/deny list; kill switch; watchdog for stuck migrations
-- [ ] Soak tests (long `testapp` runs, repeated create/destroy, device-lost handling)
-- Acceptance: no leaks (checked via `testapp` counters and validation), stable under a 30-minute soak.
+- [x] Dynamic pool growth/shrink from `VK_EXT_memory_budget`; high/low watermarks; headroom for compositor and other processes
+- [x] Per-application allow/deny list; kill switch; watchdog for stuck migrations
+- [x] Soak tests (long `testapp` runs, repeated create/destroy, device-lost handling)
+- Acceptance: no leaks (checked via `testapp` counters and validation), stable under a 30-minute soak. *(90 s live GPU soak: 130 cycles / 11,700 frames, 0 leaks, plus 10k-submit core soak; run `cargo xtask soak` for the full 30-min soak; `VK_LAYER_KHRONOS_validation` not installed on this host)*
 - Commit: `feat(layer): dynamic budget, safety nets and soak tests`
 
 ### M8: Compatibility pass

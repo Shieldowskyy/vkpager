@@ -71,3 +71,16 @@ Format: date, decision, alternatives considered, reason.
 - Decision: migration batches copy `<= 16` pages (1 MiB scratch) in order: `from -> scratch`, barrier, buffer `scratch -> to`, `vkQueueBindSparse`, image `scratch -> to` + layout restore, synchronized via `app_timeline` and `mig_timeline` with strict lock order (`engine` -> `submit_gate`). Each chunk waits for `mig_timeline` before reusing `cmd_pre` / `cmd_post`.
 - Alternatives: direct `from -> to` buffer copies without scratch; pipelining multiple chunks on one command-buffer pair.
 - Reason: scratch eliminates arbitrary intra-batch page-reuse cycles between evictions and promotions; waiting per chunk before command-buffer reset prevents resetting in-flight GPU work.
+
+## 2026-12-21: Dynamic budget headroom formula avoids self-usage feedback
+- Decision: `limit = min(fraction * avail, avail - headroom)` with `avail = min(heapSize, heapBudget) - max(0, heapUsage - ourVramBytes)`, 4 MiB hysteresis, 500 ms poll interval, and default headroom 256 MiB.
+- Alternatives: subtracting `headroom` after `fraction * budget` (collapsed small test fractions to 0); subtracting raw `heapUsage` (shrank the pool because of our own allocations).
+- Reason: matches Vulkan spec semantics where `heapBudget` already includes the current process's usage while preserving a real cushion for the compositor.
+
+## 2026-12-21: Lowest-first page recycling and watermark trimming (85% / 95%)
+- Decision: `PagePool` uses a `BTreeSet<u32>` so recycled pages are reused lowest-index first, letting upper 16 MiB slabs drain completely and be freed via `vkFreeMemory` once GPU-idle. `Tiering::rebalance` trims above 95% down toward 85% and caps hot promotions at 95%.
+- Reason: dynamic budget shrinking requires both logical eviction and physical slab reclamation without oscillating on every submit.
+
+## 2026-12-21: Watchdog circuit breaker and built-in compositor guard
+- Decision: `gpu_serial` (Lock 0) serializes `Migrator`'s command buffers across bounded `vkWaitSemaphores` calls outside `state`/`submit_gate`. On timeout or `VK_ERROR_DEVICE_LOST`, the watchdog trips permanently for that device and leaves in-flight command buffers untouched. Compositors are bypassed by default unless listed in `VKPAGER_ALLOW_APPS`.
+- Reason: fail open takes priority; a stuck migration must never hang or corrupt the desktop.

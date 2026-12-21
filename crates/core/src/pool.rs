@@ -1,5 +1,7 @@
 //! Fixed-size page pools with accounting.
 
+use std::collections::BTreeSet;
+
 use crate::Error;
 
 /// Which physical pool a page lives in.
@@ -29,7 +31,8 @@ pub struct PagePool {
     page_size: u64,
     limit: u64,
     used: u64,
-    recycled: Vec<u32>,
+    // Ordered so lower page indices are reused first, letting upper slabs drain.
+    recycled: BTreeSet<u32>,
     allocated: Vec<bool>,
 }
 
@@ -41,7 +44,7 @@ impl PagePool {
             page_size,
             limit,
             used: 0,
-            recycled: Vec::new(),
+            recycled: BTreeSet::new(),
             allocated: Vec::new(),
         }
     }
@@ -75,12 +78,12 @@ impl PagePool {
         self.limit.saturating_sub(self.used)
     }
 
-    /// Hands out one page, or `None` when the pool is at its limit.
+    /// Hands out the lowest available page index, or `None` when at the limit.
     pub fn alloc(&mut self) -> Option<u32> {
         if self.used >= self.limit {
             return None;
         }
-        let page = if let Some(p) = self.recycled.pop() {
+        let page = if let Some(p) = self.recycled.pop_first() {
             p
         } else {
             let p = u32::try_from(self.allocated.len()).ok()?;
@@ -98,7 +101,7 @@ impl PagePool {
             Some(slot) if *slot => {
                 *slot = false;
                 self.used -= 1;
-                self.recycled.push(page);
+                self.recycled.insert(page);
                 Ok(())
             }
             _ => Err(Error::PageNotAllocated),
@@ -109,6 +112,16 @@ impl PagePool {
     #[must_use]
     pub fn is_allocated(&self, page: u32) -> bool {
         self.allocated.get(page as usize).copied().unwrap_or(false)
+    }
+
+    /// Whether every page in `start..start.saturating_add(count)` is free.
+    #[must_use]
+    pub fn is_range_free(&self, start: u32, count: u32) -> bool {
+        let end = start.saturating_add(count);
+        let len = self.allocated.len();
+        let lo = (start as usize).min(len);
+        let hi = (end as usize).min(len);
+        !self.allocated[lo..hi].iter().any(|&used| used)
     }
 }
 
@@ -146,5 +159,20 @@ mod tests {
         assert_eq!(p.free(), 0);
         assert!(p.alloc().is_none());
         assert!(p.is_allocated(a));
+    }
+
+    #[test]
+    fn recycles_lowest_index_first_and_checks_ranges() {
+        let mut p = PagePool::new(4096, 8);
+        let a = p.alloc().unwrap();
+        let b = p.alloc().unwrap();
+        let c = p.alloc().unwrap();
+        assert_eq!((a, b, c), (0, 1, 2));
+        p.release(c).unwrap();
+        p.release(a).unwrap();
+        // Lowest freed index (0) comes back before 2.
+        assert_eq!(p.alloc(), Some(0));
+        assert!(p.is_range_free(2, 4));
+        assert!(!p.is_range_free(0, 2));
     }
 }

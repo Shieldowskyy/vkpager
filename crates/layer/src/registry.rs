@@ -12,6 +12,8 @@ pub struct InstanceData {
     pub next_get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
     /// API version the application requested (1.0 when unspecified).
     pub api_version: u32,
+    /// Application name from `VkApplicationInfo::pApplicationName`, if any.
+    pub app_name: Option<String>,
 }
 
 /// Optional next-layer entry points (resolved by name; may be absent).

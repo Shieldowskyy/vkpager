@@ -5,12 +5,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use parking_lot::Mutex;
 use vkpager_core::Budget;
 
 use crate::config::LayerConfig;
+use crate::memory::BudgetProber;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -45,8 +47,36 @@ enum Kind {
 
 struct State {
     vram: HashMap<u32, Budget>,
+    heap_sizes: HashMap<u32, u64>,
     host: Budget,
     records: HashMap<u64, (u64, Pool)>,
+}
+
+/// Computes a heap's VRAM limit in bytes from `VK_EXT_memory_budget` data,
+/// fraction, headroom, and optional cap while avoiding self-usage feedback.
+#[must_use]
+pub fn compute_vram_limit_bytes(
+    cfg: &LayerConfig,
+    heap_size: u64,
+    heap_budget: u64,
+    heap_usage: u64,
+    our_vram_bytes: u64,
+) -> u64 {
+    let base = if heap_budget > 0 {
+        heap_size.min(heap_budget)
+    } else {
+        heap_size
+    };
+    let untracked = heap_usage.saturating_sub(our_vram_bytes);
+    let avail = base.saturating_sub(untracked);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scaled = (avail as f64 * cfg.vram_fraction) as u64;
+    let headroom_cap = avail.saturating_sub(cfg.vram_headroom_mb.saturating_mul(MIB));
+    let mut limit = scaled.min(headroom_cap);
+    if let Some(cap_mb) = cfg.vram_limit_mb {
+        limit = limit.min(cap_mb.saturating_mul(MIB));
+    }
+    limit
 }
 
 /// Per-device tiering state.
@@ -55,6 +85,7 @@ pub struct Tier {
     pure_device_local_mask: u32,
     kinds: Vec<Kind>,
     incompatible: AtomicBool,
+    prober: Mutex<Option<(BudgetProber, Instant)>>,
     state: Mutex<State>,
 }
 
@@ -108,6 +139,7 @@ impl Tier {
         let mut kinds = Vec::new();
         let mut mask = 0u32;
         let mut vram = HashMap::new();
+        let mut heap_sizes = HashMap::new();
         for i in 0..props.memory_type_count {
             let t = props.memory_types[i as usize];
             let pure = has(t.property_flags, vk::MemoryPropertyFlags::DEVICE_LOCAL)
@@ -119,21 +151,15 @@ impl Tier {
             kinds.push(Kind::PureDeviceLocal { heap: t.heap_index });
             mask |= 1 << i;
             let heap = props.memory_heaps[t.heap_index as usize];
-            let mut base = heap.size;
-            if let Some(&b) = heap_budgets.get(t.heap_index as usize) {
-                if b > 0 {
-                    base = base.min(b);
-                }
-            }
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let scaled = (base as f64 * cfg.vram_fraction) as u64;
-            let mut limit = scaled.saturating_sub(cfg.vram_headroom_mb.saturating_mul(MIB));
-            if let Some(cap_mb) = cfg.vram_limit_mb {
-                limit = limit.min(cap_mb.saturating_mul(MIB));
-            }
+            let b = heap_budgets
+                .get(t.heap_index as usize)
+                .copied()
+                .unwrap_or(0);
+            let limit = compute_vram_limit_bytes(cfg, heap.size, b, 0, 0);
             if limit == 0 {
                 return None;
             }
+            heap_sizes.insert(t.heap_index, heap.size);
             vram.insert(t.heap_index, Budget::new(limit));
         }
         if mask == 0 {
@@ -146,12 +172,73 @@ impl Tier {
             pure_device_local_mask: mask,
             kinds,
             incompatible: AtomicBool::new(false),
+            prober: Mutex::new(None),
             state: Mutex::new(State {
                 vram,
+                heap_sizes,
                 host: Budget::new(host_limit),
                 records: HashMap::new(),
             }),
         })
+    }
+
+    /// Attaches a live `VK_EXT_memory_budget` prober for periodic refreshes
+    /// in pure `tier` mode (sparse mode polls from its worker thread instead).
+    pub fn set_budget_prober(&self, prober: BudgetProber) {
+        *self.prober.lock() = Some((prober, Instant::now()));
+    }
+
+    fn maybe_refresh(&self) {
+        let prober = {
+            let mut guard = self.prober.lock();
+            let Some((p, last)) = guard.as_mut() else {
+                return;
+            };
+            if last.elapsed() < Duration::from_millis(500) {
+                return;
+            }
+            *last = Instant::now();
+            *p
+        };
+        let samples = prober.sample();
+        let cfg = crate::config::get();
+        if let Some(new_total) = self.refresh_budgets(cfg, &samples, 0) {
+            log::debug!(
+                "dynamic VRAM budget limit updated to {} MiB",
+                new_total >> 20
+            );
+        }
+    }
+
+    /// Recomputes per-heap VRAM limits from live `(budget, usage)` samples.
+    /// Applies 4 MiB hysteresis; returns `Some(new_total_bytes)` when changed.
+    pub fn refresh_budgets(
+        &self,
+        cfg: &LayerConfig,
+        samples: &[(u64, u64)],
+        extra_vram_bytes: u64,
+    ) -> Option<u64> {
+        let mut st = self.state.lock();
+        let mut changed = false;
+        let mut total = 0u64;
+        let keys: Vec<u32> = st.vram.keys().copied().collect();
+        for heap in keys {
+            let Some(&heap_size) = st.heap_sizes.get(&heap) else {
+                continue;
+            };
+            let (b, u) = samples.get(heap as usize).copied().unwrap_or((0, 0));
+            let Some(budget) = st.vram.get_mut(&heap) else {
+                continue;
+            };
+            let our_vram = budget.used().saturating_add(extra_vram_bytes);
+            let new_limit = compute_vram_limit_bytes(cfg, heap_size, b, u, our_vram);
+            if new_limit > 0 && budget.limit().abs_diff(new_limit) >= 4 * MIB {
+                budget.set_limit(new_limit);
+                changed = true;
+            }
+            total = total.saturating_add(budget.limit());
+        }
+        changed.then_some(total)
     }
 
     /// Memory type index used for spilled allocations.
@@ -189,6 +276,7 @@ impl Tier {
         let Some(&Kind::PureDeviceLocal { heap }) = self.kinds.get(memory_type as usize) else {
             return Admission::Untracked;
         };
+        self.maybe_refresh();
         let mut st = self.state.lock();
         let Some(budget) = st.vram.get_mut(&heap) else {
             return Admission::Untracked;
@@ -329,12 +417,18 @@ mod tests {
 
     fn cfg(fraction: f64) -> LayerConfig {
         LayerConfig {
+            disabled: false,
             mode: Mode::Tier,
             vram_fraction: fraction,
             host_fraction: 0.5,
             vram_headroom_mb: 0,
             vram_limit_mb: None,
             sparse_min_kb: 1024,
+            low_watermark_pct: 85,
+            high_watermark_pct: 95,
+            allow_apps: Vec::new(),
+            deny_apps: Vec::new(),
+            watchdog_ms: 2000,
             trace_path: None,
         }
     }
@@ -415,5 +509,30 @@ mod tests {
         let t = Tier::plan(&c, &discrete_gpu(), &[400 * MIB], Some(MIB * 1000)).unwrap();
         assert_eq!(t.admit(0, 300 * MIB, true), Admission::Vram(0));
         assert_eq!(t.admit(0, MIB, true), Admission::Spill(0));
+    }
+
+    #[test]
+    fn dynamic_budget_uses_min_and_avoids_self_feedback() {
+        let mut c = cfg(0.01);
+        c.vram_headroom_mb = 256;
+        // 0.01 * 8 GiB = ~81 MiB, min(81 MiB, 8 GiB - 256 MiB) = ~81 MiB (not 0).
+        let small = compute_vram_limit_bytes(&c, 8192 * MIB, 8192 * MIB, 0, 0);
+        assert_eq!(small, (8192.0 * MIB as f64 * 0.01) as u64);
+
+        let mut c2 = cfg(0.9);
+        c2.vram_headroom_mb = 100;
+        // External usage lowers budget from 1000 MiB to 600 MiB.
+        let t = Tier::plan(&c2, &discrete_gpu(), &[1000 * MIB], Some(4000 * MIB)).unwrap();
+        assert_eq!(t.admit(0, 500 * MIB, true), Admission::Vram(0));
+        // heap_usage == our_vram (500 MiB): no self-shrink feedback loop.
+        assert!(t
+            .refresh_budgets(&c2, &[(1000 * MIB, 500 * MIB)], 0)
+            .is_none());
+        // Budget drops to 600 MiB -> limit drops to min(540, 500) = 500 MiB.
+        let shrunk = t.refresh_budgets(&c2, &[(600 * MIB, 500 * MIB)], 0);
+        assert_eq!(shrunk, Some(500 * MIB));
+        // Budget recovers to 1000 MiB -> limit grows back to 900 MiB.
+        let grown = t.refresh_budgets(&c2, &[(1000 * MIB, 500 * MIB)], 0);
+        assert_eq!(grown, Some(900 * MIB));
     }
 }

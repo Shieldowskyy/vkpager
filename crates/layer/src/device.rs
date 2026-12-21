@@ -105,7 +105,7 @@ unsafe fn try_create(
             next_gdpa(handle, name.as_ptr()).map_or(std::ptr::null(), |f| f as *const _)
         });
         let device_key = ffi::dispatch_key(vk::Handle::as_raw(handle) as usize);
-        let tier = crate::memory::build_tier(&instance, physical_device);
+        let (tier, budget_prober) = crate::memory::build_tier(&instance, physical_device);
         let next = crate::memory::resolve_next(next_gdpa, handle);
         let sparse = match (&used_caps, &tier) {
             (Some(caps), Some(t)) => crate::sparse::SparseEngine::new(
@@ -118,9 +118,15 @@ unsafe fn try_create(
                 caps,
                 app_queues,
                 t,
+                budget_prober,
             ),
             _ => None,
         };
+        if sparse.is_none() {
+            if let (Some(t), Some(p)) = (&tier, budget_prober) {
+                t.set_budget_prober(p);
+            }
+        }
         let track = tier.as_ref().map(|_| {
             crate::track::Track::new(
                 crate::track::NextTable::resolve(next_gdpa, handle),

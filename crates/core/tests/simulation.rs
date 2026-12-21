@@ -116,3 +116,102 @@ fn out_of_memory_leaves_state_untouched() {
     assert_eq!(t.stats(), before);
     t.check_invariants().unwrap();
 }
+
+#[test]
+fn dynamic_budget_shrink_and_grow_with_watermarks() {
+    let mut t = manager(1000, 1000);
+    let mut ids = Vec::new();
+    // Fill 900 pages across 9 allocations of 100 pages each.
+    for _ in 0..9 {
+        let (id, _) = t.allocate(100 * PAGE, ResourceClass::Texture).unwrap();
+        ids.push(id);
+    }
+    t.begin_submit(1).unwrap();
+    for &id in &ids[..3] {
+        t.touch(id).unwrap();
+    }
+
+    // Shrink VRAM budget to 400 pages (low=340, high=380).
+    t.set_limits(400, 1000);
+    for serial in 2..=30 {
+        t.begin_submit(serial).unwrap();
+        t.rebalance(64);
+        t.check_invariants().unwrap();
+    }
+    let shrunk = t.stats();
+    assert!(
+        shrunk.vram_used <= 340,
+        "expected VRAM drained to <= 340, got {}",
+        shrunk.vram_used
+    );
+    assert_eq!(shrunk.vram_used + shrunk.host_used, 900);
+
+    // Free upper allocations and verify lowest-first packing frees upper range.
+    t.begin_submit(31).unwrap();
+    for &id in &ids[6..] {
+        t.free(id).unwrap();
+    }
+    t.set_limits(1000, 1000);
+    for serial in 32..=60 {
+        t.begin_submit(serial).unwrap();
+        for &id in &ids[..6] {
+            t.touch(id).unwrap();
+        }
+        t.rebalance(64);
+        t.check_invariants().unwrap();
+    }
+    let grown = t.stats();
+    assert!(grown.vram_used <= 950, "expected <= high watermark (950)");
+    assert_eq!(grown.vram_used + grown.host_used, 600);
+    assert!(
+        grown.vram_used >= 570,
+        "hot allocations should promote back"
+    );
+}
+
+#[test]
+fn long_soak_churn_no_leaks() {
+    let mut t = manager(256, 512);
+    let mut ids: Vec<AllocId> = Vec::new();
+    let mut rng = Rng(0xC0FF_EE42_1337_BABE);
+    for serial in 1..=10_000u64 {
+        t.begin_submit(serial).unwrap();
+        if serial % 200 == 0 {
+            let vram = 128 + (rng.next() % 192);
+            t.set_limits(vram, 512);
+        }
+        match rng.next() % 5 {
+            0 | 1 => {
+                let pages = 1 + (rng.next() % 24);
+                let class = if rng.next() % 8 == 0 {
+                    ResourceClass::Pinned
+                } else {
+                    ResourceClass::Texture
+                };
+                if let Ok((id, _)) = t.allocate(pages * PAGE, class) {
+                    ids.push(id);
+                }
+            }
+            2 if !ids.is_empty() => {
+                let idx = (rng.next() % ids.len() as u64) as usize;
+                t.free(ids.swap_remove(idx)).unwrap();
+            }
+            3 if !ids.is_empty() => {
+                let idx = (rng.next() % ids.len() as u64) as usize;
+                t.touch(ids[idx]).unwrap();
+            }
+            _ => {}
+        }
+        if serial % 4 == 0 {
+            t.rebalance(32);
+        }
+        if serial % 50 == 0 {
+            t.check_invariants().unwrap();
+        }
+    }
+    for id in ids {
+        t.free(id).unwrap();
+    }
+    let s = t.stats();
+    assert_eq!((s.vram_used, s.host_used, s.allocations), (0, 0, 0));
+}

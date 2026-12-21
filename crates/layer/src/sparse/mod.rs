@@ -14,16 +14,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ash::vk;
 use parking_lot::Mutex;
 use vkpager_core::{AllocId, Clock, Config as CoreConfig, ResourceClass, Tiering};
 
 use crate::config::LayerConfig;
-use crate::memory::cast_fn;
+use crate::memory::{cast_fn, BudgetProber};
 use crate::registry::InstanceData;
-use crate::sparse::arena::{probe_memory_types, SlabArena, PAGE_SIZE};
+use crate::safety::Watchdog;
+use crate::sparse::arena::{probe_memory_types, SlabArena, PAGE_SIZE, SLAB_SIZE};
 use crate::sparse::caps::{AppQueueCounts, SparseCaps};
 use crate::sparse::migrate::{
     chunk_moves, execute_batch, run_worker, InitialBind, Migrator, SubmitGate, TimelineFns,
@@ -113,7 +114,15 @@ pub struct SparseEngine {
     pub app_queues: AppQueueCounts,
     pub fns: Option<SparseFns>,
     pub migrator: Migrator,
-    /// Lock 1: always lock before `submit_gate`.
+    pub watchdog: Watchdog,
+    budget_prober: Option<BudgetProber>,
+    heap_sizes: Vec<u64>,
+    last_budget_poll: Mutex<Instant>,
+    reclaimed_slabs: AtomicU64,
+    /// Lock 0: serializes `Migrator`'s `cmd_pre`/`cmd_post` across waits.
+    /// Strict lock order: `gpu_serial` (0) -> `state` (1) -> `submit_gate` (2).
+    gpu_serial: Mutex<()>,
+    /// Lock 1: always lock after `gpu_serial` and before `submit_gate`.
     pub state: Mutex<EngineState>,
     /// Lock 2: serializes `vkQueueSubmit`, `vkQueueBindSparse`, and `vkDeviceWaitIdle`.
     pub submit_gate: Mutex<SubmitGate>,
@@ -139,6 +148,7 @@ impl SparseEngine {
         caps: &SparseCaps,
         app_queues: AppQueueCounts,
         tier: &Tier,
+        budget_prober: Option<BudgetProber>,
     ) -> Option<Arc<Self>> {
         let tl = TimelineFns::resolve(gdpa, device).or_else(|| {
             log::info!("timeline semaphore functions missing; falling back to tier");
@@ -178,7 +188,11 @@ impl SparseEngine {
             host_pages: host_limit_pages,
             use_window: 8,
         };
-        let tiering = Tiering::new(&core_cfg, Box::new(MonotonicClock(Instant::now())));
+        let mut tiering = Tiering::new(&core_cfg, Box::new(MonotonicClock(Instant::now())));
+        tiering.set_watermarks(cfg.low_watermark_pct, cfg.high_watermark_pct);
+        let heap_sizes: Vec<u64> = (0..mem_props.memory_heap_count as usize)
+            .map(|i| mem_props.memory_heaps[i].size)
+            .collect();
         let fns = SparseFns::resolve(instance, gdpa, device);
         let sparse_buffers = probed.sparse_buffers;
         let sparse_images = probed.sparse_images && fns.is_some();
@@ -198,6 +212,12 @@ impl SparseEngine {
             app_queues,
             fns,
             migrator,
+            watchdog: Watchdog::new(cfg.watchdog_ms),
+            budget_prober,
+            heap_sizes,
+            last_budget_poll: Mutex::new(Instant::now()),
+            reclaimed_slabs: AtomicU64::new(0),
+            gpu_serial: Mutex::new(()),
             state: Mutex::new(EngineState {
                 tiering,
                 arena: SlabArena::new(&probed),
@@ -315,7 +335,7 @@ impl SparseEngine {
         alloc: *const vk::AllocationCallbacks<'_>,
         out: *mut vk::Buffer,
     ) -> Option<vk::Result> {
-        if !self.sparse_buffers || info.is_null() {
+        if !self.sparse_buffers || self.watchdog.is_tripped() || info.is_null() {
             return None;
         }
         // SAFETY: `info` is valid for this call.
@@ -362,7 +382,7 @@ impl SparseEngine {
         out: *mut vk::Image,
     ) -> Option<vk::Result> {
         let fns = self.fns?;
-        if !self.sparse_images || info.is_null() {
+        if !self.sparse_images || self.watchdog.is_tripped() || info.is_null() {
             return None;
         }
         // SAFETY: `info` is valid for this call.
@@ -510,7 +530,7 @@ impl SparseEngine {
         info: &vk::MemoryAllocateInfo<'_>,
         out: *mut vk::DeviceMemory,
     ) -> bool {
-        if !tier.is_pure_device_local(info.memory_type_index) {
+        if self.watchdog.is_tripped() || !tier.is_pure_device_local(info.memory_type_index) {
             return false;
         }
         if !unsafe { self.chain_allows_vmem(info.p_next) } {
@@ -620,68 +640,74 @@ impl SparseEngine {
     }
 
     fn bind_sparse_resource(&self, is_buffer: bool, raw_res: u64, mem_raw: u64) -> vk::Result {
-        let mut st = self.state.lock();
-        let mut res = if is_buffer {
-            let Some(r) = st.pending_buffers.remove(&raw_res) else {
-                return vk::Result::SUCCESS;
-            };
-            r
-        } else {
-            let Some(r) = st.pending_images.remove(&raw_res) else {
-                return vk::Result::SUCCESS;
-            };
-            r
-        };
-
-        // Allocate pinned VRAM mip tail if the image has one.
-        let mut tail_bytes = 0u64;
-        if let SparseKind::Image2D {
-            mip_levels,
-            mip_tail_first_lod,
-            mip_tail_size,
-            single_mip_tail,
-            array_layers,
-            memory_type_bits,
-            ref mut mip_tail_memory,
-            ..
-        } = res.kind
-        {
-            if mip_levels > mip_tail_first_lod && mip_tail_size > 0 {
-                let total = if single_mip_tail {
-                    mip_tail_size
-                } else {
-                    mip_tail_size.saturating_mul(u64::from(array_layers))
+        // Acquire Lock 0 (`gpu_serial`) before Lock 1 (`state`) so we can wait
+        // on each migration chunk without holding `state`.
+        let _gpu = self.gpu_serial.lock();
+        let (alloc_id, evictions, pages) = {
+            let mut st = self.state.lock();
+            let mut res = if is_buffer {
+                let Some(r) = st.pending_buffers.remove(&raw_res) else {
+                    return vk::Result::SUCCESS;
                 };
-                match unsafe {
-                    st.arena.alloc_pinned_vram(
-                        self.migrator.device,
-                        &self.migrator.fp,
-                        total,
-                        memory_type_bits,
-                    )
-                } {
-                    Ok(m) => {
-                        *mip_tail_memory = Some(m);
-                        tail_bytes = total;
-                        st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(total);
-                        st.recompute_limits();
-                    }
-                    Err(e) => {
-                        log::warn!("failed to allocate mip tail ({total} B): {e:?}");
-                        return e;
+                r
+            } else {
+                let Some(r) = st.pending_images.remove(&raw_res) else {
+                    return vk::Result::SUCCESS;
+                };
+                r
+            };
+
+            // Allocate pinned VRAM mip tail if the image has one.
+            let mut tail_bytes = 0u64;
+            if let SparseKind::Image2D {
+                mip_levels,
+                mip_tail_first_lod,
+                mip_tail_size,
+                single_mip_tail,
+                array_layers,
+                memory_type_bits,
+                ref mut mip_tail_memory,
+                ..
+            } = res.kind
+            {
+                if mip_levels > mip_tail_first_lod && mip_tail_size > 0 {
+                    let total = if single_mip_tail {
+                        mip_tail_size
+                    } else {
+                        mip_tail_size.saturating_mul(u64::from(array_layers))
+                    };
+                    match unsafe {
+                        st.arena.alloc_pinned_vram(
+                            self.migrator.device,
+                            &self.migrator.fp,
+                            total,
+                            memory_type_bits,
+                        )
+                    } {
+                        Ok(m) => {
+                            *mip_tail_memory = Some(m);
+                            tail_bytes = total;
+                            st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(total);
+                            st.recompute_limits();
+                        }
+                        Err(e) => {
+                            log::warn!("failed to allocate mip tail ({total} B): {e:?}");
+                            return e;
+                        }
                     }
                 }
             }
-        }
 
-        let pages_needed = res.kind.page_count();
-        let class = if is_buffer {
-            ResourceClass::GeometryBuffer
-        } else {
-            ResourceClass::Texture
-        };
-        let (alloc_id, evictions) =
-            match st.tiering.allocate(pages_needed as u64 * PAGE_SIZE, class) {
+            let pages_needed = res.kind.page_count();
+            let class = if is_buffer {
+                ResourceClass::GeometryBuffer
+            } else {
+                ResourceClass::Texture
+            };
+            let (alloc_id, evictions) = match st
+                .tiering
+                .allocate(pages_needed as u64 * PAGE_SIZE, class)
+            {
                 Ok(pair) => pair,
                 Err(e) => {
                     log::warn!("sparse tiering allocate failed ({pages_needed} pages): {e}");
@@ -701,41 +727,90 @@ impl SparseEngine {
                 }
             };
 
-        let pages = match st.tiering.allocation(alloc_id) {
-            Ok(a) => a.pages.clone(),
-            Err(_) => return vk::Result::ERROR_UNKNOWN,
-        };
-        res.alloc_id = Some(alloc_id);
-        if resource::is_vmem(mem_raw) {
-            res.vmem_handle = Some(mem_raw);
-            if let Some(vm) = st.vmems.get_mut(&mem_raw) {
-                vm.bound_allocs.push(alloc_id);
+            let pages = match st.tiering.allocation(alloc_id) {
+                Ok(a) => a.pages.clone(),
+                Err(_) => return vk::Result::ERROR_UNKNOWN,
+            };
+            res.alloc_id = Some(alloc_id);
+            if resource::is_vmem(mem_raw) {
+                res.vmem_handle = Some(mem_raw);
+                if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+                    vm.bound_allocs.push(alloc_id);
+                }
             }
-        }
-        if tail_bytes > 0 {
-            st.mip_tail_bytes.insert(alloc_id, tail_bytes);
-        }
-        if is_buffer {
-            st.buffer_to_alloc.insert(raw_res, alloc_id);
-        } else {
-            st.image_to_alloc.insert(raw_res, alloc_id);
-        }
-        st.resources.insert(alloc_id, res);
-
-        {
-            let mut g = self.submit_gate.lock();
+            if tail_bytes > 0 {
+                st.mip_tail_bytes.insert(alloc_id, tail_bytes);
+            }
             if is_buffer {
-                g.buffer_to_alloc.insert(raw_res, alloc_id);
+                st.buffer_to_alloc.insert(raw_res, alloc_id);
             } else {
-                g.image_to_alloc.insert(raw_res, alloc_id);
-                let l = g.image_layouts.get(&raw_res).copied().unwrap_or(0);
-                g.sync.entry(alloc_id).or_default().known_layout = l;
+                st.image_to_alloc.insert(raw_res, alloc_id);
             }
-        }
+            st.resources.insert(alloc_id, res);
 
-        // Realize any eviction moves before binding the new resource.
+            {
+                let mut g = self.submit_gate.lock();
+                if is_buffer {
+                    g.buffer_to_alloc.insert(raw_res, alloc_id);
+                } else {
+                    g.image_to_alloc.insert(raw_res, alloc_id);
+                    let l = g.image_layouts.get(&raw_res).copied().unwrap_or(0);
+                    g.sync.entry(alloc_id).or_default().known_layout = l;
+                }
+            }
+            (alloc_id, evictions, pages)
+        };
+
         let mut last_m = 0u64;
         for chunk in chunk_moves(&evictions) {
+            let m = {
+                let mut st = self.state.lock();
+                let EngineState {
+                    ref mut arena,
+                    ref resources,
+                    ..
+                } = *st;
+                match execute_batch(
+                    &self.migrator,
+                    arena,
+                    resources,
+                    &self.submit_gate,
+                    chunk,
+                    &[],
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        log::warn!("eviction during bind failed: {e:?}");
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            self.watchdog.mark_device_lost("eviction bind");
+                        }
+                        return e;
+                    }
+                }
+            };
+            last_m = last_m.max(m);
+            if m > 0 {
+                let wr = self.migrator.wait_counter(
+                    self.migrator.mig_timeline,
+                    m,
+                    self.watchdog.timeout_ns(),
+                );
+                let cur = self.migrator.query_counter(self.migrator.mig_timeline);
+                if !self.watchdog.check_wait_result(wr, m, cur) {
+                    return if self.watchdog.is_device_lost() {
+                        vk::Result::ERROR_DEVICE_LOST
+                    } else {
+                        wr
+                    };
+                }
+            }
+        }
+        let init = [InitialBind {
+            alloc: alloc_id,
+            pages,
+        }];
+        let bind_m = {
+            let mut st = self.state.lock();
             let EngineState {
                 ref mut arena,
                 ref resources,
@@ -746,53 +821,38 @@ impl SparseEngine {
                 arena,
                 resources,
                 &self.submit_gate,
-                chunk,
                 &[],
+                &init,
             ) {
-                Ok(m) => {
-                    last_m = last_m.max(m);
-                    if m > 0 {
-                        let _ = self.migrator.wait_counter(self.migrator.mig_timeline, m);
-                    }
-                }
+                Ok(m) => m,
                 Err(e) => {
-                    log::warn!("eviction during bind failed: {e:?}");
+                    log::warn!("initial sparse bind failed: {e:?}");
+                    if e == vk::Result::ERROR_DEVICE_LOST {
+                        self.watchdog.mark_device_lost("initial sparse bind");
+                    }
                     return e;
                 }
             }
-        }
-        // Realize initial bind of the new resource.
-        let init = [InitialBind {
-            alloc: alloc_id,
-            pages,
-        }];
-        let EngineState {
-            ref mut arena,
-            ref resources,
-            ..
-        } = *st;
-        let bind_m = match execute_batch(
-            &self.migrator,
-            arena,
-            resources,
-            &self.submit_gate,
-            &[],
-            &init,
-        ) {
-            Ok(m) => m,
-            Err(e) => {
-                log::warn!("initial sparse bind failed: {e:?}");
-                return e;
-            }
         };
         last_m = last_m.max(bind_m);
-        if let Some(r) = st.resources.get_mut(&alloc_id) {
+        if let Some(r) = self.state.lock().resources.get_mut(&alloc_id) {
             r.ready_mig_serial = last_m;
         }
-        drop(st);
-        let _ = self
-            .migrator
-            .wait_counter(self.migrator.mig_timeline, last_m);
+        if last_m > 0 {
+            let wr = self.migrator.wait_counter(
+                self.migrator.mig_timeline,
+                last_m,
+                self.watchdog.timeout_ns(),
+            );
+            let cur = self.migrator.query_counter(self.migrator.mig_timeline);
+            if !self.watchdog.check_wait_result(wr, last_m, cur) {
+                return if self.watchdog.is_device_lost() {
+                    vk::Result::ERROR_DEVICE_LOST
+                } else {
+                    wr
+                };
+            }
+        }
         vk::Result::SUCCESS
     }
 
@@ -941,10 +1001,14 @@ impl SparseEngine {
             }
             (wait_mig, tail)
         };
-        if wait_mig > 0 {
-            let _ = self
-                .migrator
-                .wait_counter(self.migrator.mig_timeline, wait_mig);
+        if wait_mig > 0 && !self.watchdog.is_device_lost() {
+            let wr = self.migrator.wait_counter(
+                self.migrator.mig_timeline,
+                wait_mig,
+                self.watchdog.timeout_ns(),
+            );
+            let cur = self.migrator.query_counter(self.migrator.mig_timeline);
+            let _ = self.watchdog.check_wait_result(wr, wait_mig, cur);
         }
         if let Some(mem) = mip_tail {
             unsafe {
@@ -1078,13 +1142,17 @@ impl SparseEngine {
                     fence,
                 )
             };
+            if res == vk::Result::ERROR_DEVICE_LOST {
+                self.watchdog.mark_device_lost("vkQueueSubmit");
+                return res;
+            }
             if res != vk::Result::SUCCESS {
                 return res;
             }
             (serial, touched_set)
         };
 
-        if !touched.is_empty() {
+        if !touched.is_empty() && !self.watchdog.is_tripped() {
             if let Some(tx) = self.worker_tx.lock().as_ref() {
                 let _ = tx.send(WorkerMsg::Submit {
                     serial: app_serial,
@@ -1170,13 +1238,17 @@ impl SparseEngine {
                     fence,
                 )
             };
+            if res == vk::Result::ERROR_DEVICE_LOST {
+                self.watchdog.mark_device_lost("vkQueueSubmit2");
+                return res;
+            }
             if res != vk::Result::SUCCESS {
                 return res;
             }
             (serial, touched_set)
         };
 
-        if !touched.is_empty() {
+        if !touched.is_empty() && !self.watchdog.is_tripped() {
             if let Some(tx) = self.worker_tx.lock().as_ref() {
                 let _ = tx.send(WorkerMsg::Submit {
                     serial: app_serial,
@@ -1188,10 +1260,20 @@ impl SparseEngine {
     }
 
     /// Processes queued submits on the background worker thread and executes
-    /// resulting promotion/eviction batches.
+    /// resulting promotion/eviction batches, dynamic budget updates, and empty
+    /// slab reclamation.
     pub fn process_submits(&self, submits: &[(u64, Vec<AllocId>)]) {
-        let mut last_m = 0u64;
-        {
+        if self.watchdog.is_tripped() {
+            return;
+        }
+        // Acquire Lock 0 (`gpu_serial`) so we can wait between chunks without
+        // holding Lock 1 (`state`).
+        let _gpu = self.gpu_serial.lock();
+
+        // Poll VK_EXT_memory_budget at most every 500 ms.
+        self.maybe_refresh_budget();
+
+        let moves = {
             let mut st = self.state.lock();
             for (serial, touched) in submits {
                 if st.tiering.begin_submit(*serial).is_err() {
@@ -1201,8 +1283,16 @@ impl SparseEngine {
                     let _ = st.tiering.touch(id);
                 }
             }
-            let moves = st.tiering.rebalance(REBALANCE_BUDGET);
-            for chunk in chunk_moves(&moves) {
+            st.tiering.rebalance(REBALANCE_BUDGET)
+        };
+
+        let mut last_m = 0u64;
+        for chunk in chunk_moves(&moves) {
+            if self.watchdog.is_tripped() {
+                break;
+            }
+            let m = {
+                let mut st = self.state.lock();
                 let EngineState {
                     ref mut arena,
                     ref resources,
@@ -1216,29 +1306,111 @@ impl SparseEngine {
                     chunk,
                     &[],
                 ) {
-                    Ok(m) => {
-                        last_m = last_m.max(m);
-                        // Wait before reusing cmd_pre / cmd_post for the next chunk.
-                        if m > 0 {
-                            let _ = self.migrator.wait_counter(self.migrator.mig_timeline, m);
-                        }
-                    }
+                    Ok(m) => m,
                     Err(e) => {
                         log::warn!("migration batch failed: {e:?}");
+                        if e == vk::Result::ERROR_DEVICE_LOST {
+                            self.watchdog.mark_device_lost("migration batch");
+                        }
                         break;
                     }
                 }
+            };
+            last_m = last_m.max(m);
+            if m > 0 {
+                // Wait outside `state`/`submit_gate` before reusing cmd_pre/cmd_post.
+                let wr = self.migrator.wait_counter(
+                    self.migrator.mig_timeline,
+                    m,
+                    self.watchdog.timeout_ns(),
+                );
+                let cur = self.migrator.query_counter(self.migrator.mig_timeline);
+                if !self.watchdog.check_wait_result(wr, m, cur) {
+                    break;
+                }
             }
+        }
+        if last_m > 0 && !self.watchdog.is_tripped() {
+            let mut st = self.state.lock();
             for m in &moves {
                 if let Some(r) = st.resources.get_mut(&m.alloc) {
                     r.ready_mig_serial = r.ready_mig_serial.max(last_m);
                 }
             }
+            let eff_vram_bytes = st.tiering.stats().vram_limit.saturating_mul(PAGE_SIZE);
+            if st.arena.vram_allocated_bytes() > eff_vram_bytes.saturating_add(SLAB_SIZE) {
+                let cur_app = self.migrator.query_counter(self.migrator.app_timeline);
+                let cur_mig = self.migrator.query_counter(self.migrator.mig_timeline);
+                let target_slabs = usize::try_from(eff_vram_bytes.div_ceil(SLAB_SIZE))
+                    .unwrap_or(1)
+                    .max(1);
+                let EngineState {
+                    ref mut arena,
+                    ref tiering,
+                    ..
+                } = *st;
+                // SAFETY: device/fp valid; reclaim checks range free and GPU idle.
+                let freed = unsafe {
+                    arena.reclaim_empty_vram_slabs(
+                        self.migrator.device,
+                        &self.migrator.fp,
+                        tiering,
+                        target_slabs,
+                        cur_app,
+                        cur_mig,
+                    )
+                };
+                if freed > 0 {
+                    self.reclaimed_slabs
+                        .fetch_add(freed as u64, Ordering::Relaxed);
+                    log::debug!("reclaimed {freed} empty VRAM slab(s)");
+                }
+            }
         }
-        if last_m > 0 {
-            let _ = self
-                .migrator
-                .wait_counter(self.migrator.mig_timeline, last_m);
+    }
+
+    fn maybe_refresh_budget(&self) {
+        let Some(prober) = &self.budget_prober else {
+            return;
+        };
+        {
+            let mut last = self.last_budget_poll.lock();
+            if last.elapsed() < Duration::from_millis(500) {
+                return;
+            }
+            *last = Instant::now();
+        }
+        let samples = prober.sample();
+        let cfg = crate::config::get();
+        let mut st = self.state.lock();
+        let our_vram = st
+            .arena
+            .vram_allocated_bytes()
+            .saturating_add(st.pinned_vram_bytes);
+        let mut new_total_bytes = 0u64;
+        for (heap, &heap_size) in self.heap_sizes.iter().enumerate() {
+            if let Some(&(b, u)) = samples.get(heap) {
+                if b > 0 && heap_size > 0 {
+                    let lim = crate::tier::compute_vram_limit_bytes(cfg, heap_size, b, u, our_vram);
+                    new_total_bytes = new_total_bytes.saturating_add(lim);
+                }
+            }
+        }
+        if new_total_bytes == 0 {
+            return;
+        }
+        if let Some(cap_mb) = cfg.vram_limit_mb {
+            new_total_bytes = new_total_bytes.min(cap_mb.saturating_mul(1024 * 1024));
+        }
+        let new_pages = (new_total_bytes / PAGE_SIZE).max(1);
+        if st.vram_limit_pages.abs_diff(new_pages) >= 64 {
+            log::debug!(
+                "dynamic VRAM pool limit: {} -> {} MiB",
+                (st.vram_limit_pages * PAGE_SIZE) >> 20,
+                (new_pages * PAGE_SIZE) >> 20
+            );
+            st.vram_limit_pages = new_pages;
+            st.recompute_limits();
         }
     }
 
@@ -1254,18 +1426,23 @@ impl SparseEngine {
         if let Some(handle) = self.worker_handle.lock().take() {
             let _ = handle.join();
         }
+        let _gpu = self.gpu_serial.lock();
         let mut st = self.state.lock();
         let _g = self.submit_gate.lock();
-        // SAFETY: worker stopped; serialize device idle before freeing GPU objects.
-        unsafe {
-            let _ = (self.migrator.fp.device_wait_idle)(self.migrator.device);
+        if !self.watchdog.is_device_lost() {
+            // SAFETY: worker stopped; serialize device idle before freeing GPU objects.
+            unsafe {
+                let _ = (self.migrator.fp.device_wait_idle)(self.migrator.device);
+            }
         }
         let stats = st.tiering.stats();
         let (v_slabs, h_slabs) = st.arena.slab_counts();
         let migrated = self.migrator.migrated_bytes.load(Ordering::Relaxed);
         let batches = self.migrator.batches.load(Ordering::Relaxed);
+        let reclaimed = self.reclaimed_slabs.load(Ordering::Relaxed);
+        let trips = self.watchdog.trips();
         log::info!(
-            "sparse shutdown: migrated {migrated} bytes in {batches} batches; slabs vram={v_slabs}, host={h_slabs}; pages vram={}/{} host={}/{}",
+            "sparse shutdown: migrated {migrated} bytes in {batches} batches; slabs vram={v_slabs}, host={h_slabs}, reclaimed={reclaimed}; pages vram={}/{} host={}/{}; watchdog_trips={trips}",
             stats.vram_used,
             stats.vram_limit,
             stats.host_used,

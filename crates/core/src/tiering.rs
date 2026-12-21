@@ -64,6 +64,8 @@ pub struct Tiering {
     clock: Box<dyn Clock + Send + Sync>,
     serial: u64,
     use_window: u64,
+    low_watermark_pct: u8,
+    high_watermark_pct: u8,
 }
 
 impl Tiering {
@@ -77,6 +79,34 @@ impl Tiering {
             clock,
             serial: 0,
             use_window: config.use_window.max(1),
+            low_watermark_pct: 85,
+            high_watermark_pct: 95,
+        }
+    }
+
+    /// Sets VRAM low/high watermarks as percentages in `1..=100`.
+    pub fn set_watermarks(&mut self, low_pct: u8, high_pct: u8) {
+        let high = high_pct.clamp(1, 100);
+        let low = low_pct.clamp(1, high);
+        self.low_watermark_pct = low;
+        self.high_watermark_pct = high;
+    }
+
+    /// Returns `(low_pages, high_pages)` computed from the current VRAM limit.
+    #[must_use]
+    pub fn watermarks(&self) -> (u64, u64) {
+        let limit = self.vram.limit();
+        let high = limit.saturating_mul(u64::from(self.high_watermark_pct)) / 100;
+        let low = limit.saturating_mul(u64::from(self.low_watermark_pct)) / 100;
+        (low, high)
+    }
+
+    /// Whether every page in `start..start.saturating_add(count)` of `pool` is free.
+    #[must_use]
+    pub fn is_range_free(&self, pool: PoolId, start: u32, count: u32) -> bool {
+        match pool {
+            PoolId::Vram => self.vram.is_range_free(start, count),
+            PoolId::Host => self.host.is_range_free(start, count),
         }
     }
 
@@ -230,14 +260,28 @@ impl Tiering {
         })
     }
 
-    /// Promotes host pages of allocations used in the current submit into
-    /// VRAM, evicting colder pages as needed.
+    /// Trims VRAM back toward the low watermark when above the high watermark
+    /// (for example after a dynamic budget shrink), then promotes host pages of
+    /// allocations used in the current submit up to the high watermark.
     ///
     /// `budget` bounds the number of page moves per call; it is soft and may
     /// be exceeded by one eviction. Returns the moves the caller must realize.
     pub fn rebalance(&mut self, budget: usize) -> Vec<Move> {
         let mut moves = Vec::new();
-        if self.serial == 0 {
+        if budget == 0 {
+            return moves;
+        }
+        let (low_pages, high_pages) = self.watermarks();
+
+        // Step A: drain excess VRAM down toward low_pages when over high_pages.
+        if self.vram.used() > high_pages {
+            let excess = self.vram.used().saturating_sub(low_pages);
+            let want = excess.min(budget as u64);
+            self.evict_pages(want, &mut moves);
+        }
+
+        // Step B: promote hot allocations up to high_pages.
+        if self.serial == 0 || high_pages == 0 || self.vram.used() > high_pages {
             return moves;
         }
         for id in self.promotion_candidates() {
@@ -246,7 +290,7 @@ impl Tiering {
                 if moves.len() >= budget {
                     return moves;
                 }
-                if self.vram.free() == 0 && self.evict_pages(1, &mut moves) == 0 {
+                if self.vram.used() >= high_pages && self.evict_pages(1, &mut moves) == 0 {
                     return moves;
                 }
                 match self.move_page(id, idx, PoolId::Vram) {

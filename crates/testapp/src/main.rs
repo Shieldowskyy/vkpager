@@ -6,6 +6,7 @@
 mod bench;
 mod gpu;
 mod sim;
+mod soak;
 mod stats;
 
 use sim::{Config, Mode, Outcome};
@@ -144,6 +145,39 @@ fn gpu_bench(args: &[String]) -> std::process::ExitCode {
     }
 }
 
+fn gpu_soak(args: &[String]) -> std::process::ExitCode {
+    let mut cfg = soak::SoakArgs {
+        duration_secs: 0,
+        cycles: 10,
+        working_set_mib: 96,
+        frames_per_cycle: 60,
+    };
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().and_then(|v| v.parse::<u64>().ok());
+        match (flag.as_str(), value) {
+            ("--duration-secs", Some(v)) => cfg.duration_secs = v,
+            ("--cycles", Some(v)) => cfg.cycles = v as usize,
+            ("--working-set-mib", Some(v)) => cfg.working_set_mib = v,
+            ("--frames-per-cycle", Some(v)) => cfg.frames_per_cycle = v as usize,
+            _ => {
+                eprintln!(
+                    "usage: vkpager-testapp gpu-soak [--duration-secs N] [--cycles N] [--working-set-mib N] [--frames-per-cycle N]\n(hard-capped at {} MiB)",
+                    bench::BENCH_HARD_CAP_MIB
+                );
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
+    let (json, ok) = soak::run(&cfg);
+    println!("{json}");
+    if ok {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("gpu-probe") {
@@ -151,6 +185,9 @@ fn main() -> std::process::ExitCode {
     }
     if args.first().map(String::as_str) == Some("gpu-bench") {
         return gpu_bench(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("gpu-soak") {
+        return gpu_soak(&args[1..]);
     }
     match parse(&args) {
         Ok(cfg) => {
