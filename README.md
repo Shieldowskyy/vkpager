@@ -64,6 +64,18 @@ multiplayer titles), set launch options to:
 VK_ADD_IMPLICIT_LAYER_PATH=/tmp/vkpager VKPAGER_ENABLE=1 VKPAGER_MODE=sparse %command%
 ```
 
+Outside Steam (standalone Wine, Lutris, Heroic), set the same environment
+variables in the game's launch environment. If Steam Linux Runtime (`sniper`)
+hides the manifest directory inside the container, also add
+`PRESSURE_VESSEL_FILESYSTEMS_RW=/tmp/vkpager` (untested).
+
+To verify the layer loaded, add `VKPAGER_LOG=info` (for Steam, add `PROTON_LOG=1`
+and check `~/steam-<appid>.log`) and look for:
+
+- `sparse mode active` — sparse 2D texture paging is active
+- `tier mode active` — stage-1 allocation spilling only (e.g. Vulkan 1.0 apps)
+- `unified-memory device` or `bypassed` — pass-through (no-op)
+
 Useful safety and diagnostic variables (full reference in
 [docs/CONFIG.md](docs/CONFIG.md)):
 
