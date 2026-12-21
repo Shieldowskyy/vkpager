@@ -18,8 +18,32 @@ warning and the default is used: a typo must never break an application.
 | `VKPAGER_ALLOW_APPS` | unset | Optional comma-separated case-insensitive wildcard allow-list (exe basename, `argv[0]` basename incl. Wine `\`, or `pApplicationName`). |
 | `VKPAGER_DENY_APPS` | unset | Comma-separated case-insensitive wildcard deny-list (takes precedence over allow-list). Built-in compositor guard bypasses compositors by default when no allow-list is set. |
 | `VKPAGER_WATCHDOG_MS` | `2000` | Timeout in ms (min `10`) for migration timeline waits; on timeout or `VK_ERROR_DEVICE_LOST`, further sparse migrations are disabled. |
-| `VKPAGER_TRACE` | unset | File that receives the per-submit access trace (format in `core/src/trace.rs`). Only in `tier` / `sparse` mode. |
+| `VKPAGER_TRACE` | unset | File that receives the per-submit access trace (format in `core/src/trace.rs`). Only in `tier` / `sparse` mode. Additional tiered `VkDevice`s in the same process write to `<path>.1`, `<path>.2`, etc. |
 | `VKPAGER_LOG` | `warn` | `error`, `warn`, `info`, `debug`, `trace`. |
 
-In `tier` mode the layer does nothing on devices without a separate host
-memory heap (integrated GPUs) or when system RAM size is unknown.
+In both `tier` and `sparse` modes, the layer passes through unmodified on
+unified-memory devices (UMA / integrated / CPU software renderers such as
+`llvmpipe`) without a separate non-`DEVICE_LOCAL` host heap, or when system RAM
+size is unknown.
+
+## Examples
+
+Normal single-player desktop / Proton run (sparse mode with info logging):
+
+```bash
+VK_ADD_IMPLICIT_LAYER_PATH=/path/to/manifest \
+  VKPAGER_ENABLE=1 VKPAGER_MODE=sparse VKPAGER_LOG=info <app>
+```
+
+Safe overcommit testing on a shared desktop GPU (virtual 64 MiB VRAM cap):
+
+```bash
+VK_ADD_IMPLICIT_LAYER_PATH=/path/to/manifest \
+  VKPAGER_ENABLE=1 VKPAGER_MODE=sparse VKPAGER_VRAM_LIMIT_MB=64 VKPAGER_LOG=info <app>
+```
+
+Emergency bypass without removing the manifest:
+
+```bash
+VKPAGER_DISABLE=1 <app>
+```

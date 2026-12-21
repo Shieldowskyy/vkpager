@@ -1,23 +1,57 @@
 # Architecture
 
-Skeleton. See ROADMAP.md section 1 and 2 for the design intent.
+See [ROADMAP.md](../ROADMAP.md) sections 1 and 2 for the design goals and
+constraints, and [docs/DECISIONS.md](DECISIONS.md) for the rationale behind each
+architectural choice.
 
-- `crates/core`: page pools, page table, eviction policy (pure Rust, no unsafe).
-- `crates/layer`: Vulkan layer cdylib (loader interface, dispatch, hooks).
-- `crates/testapp`: stress and frame-time benchmark.
-- `xtask`: build and check automation.
+## Workspace overview
+
+- `crates/core` (`vkpager-core`): pure Rust (`#![forbid(unsafe_code)]`,
+  `#![deny(missing_docs)]`, no Vulkan or OS API). Owns `PagePool` (lowest-first
+  `BTreeSet<u32>` page recycling and `is_range_free`), `PageTable` (virtual
+  allocation -> pages with split/merge), `Tiering` (LRU-by-submit-serial
+  eviction with resource class ranks, pinned classes, and 85%/95% watermarks),
+  `Budget`, `Clock`/`ManualClock`, and deterministic `TraceEvent` replay.
+- `crates/layer` (`vkpager-layer`): implicit Vulkan layer `cdylib`.
+  - **Loader negotiation & dispatch firewall** (`proc_addr.rs`, `instance.rs`,
+    `device.rs`, `registry.rs`, `ffi.rs`, `guard.rs`, `logging.rs`): exports
+    `vkNegotiateLoaderLayerInterfaceVersion` (interface v2), keys instance and
+    device tables by loader dispatch pointer, copies the parent `VkDevice`
+    dispatch pointer onto private queues/command buffers via
+    `ffi::init_child_dispatch`, resolves device pointers from the device link
+    (never relying on instance-level `vkGetDeviceProcAddr`), and wraps every
+    `extern "system"` entry point in `catch_unwind` (`guard` / `guard_opt`).
+  - **Configuration & platform** (`config.rs`, `platform.rs`): parses
+    environment variables (invalid values warn and fall back to defaults), reads
+    total RAM, and extracts process names (including Wine/Proton `\` paths).
+  - **Stage-1 allocation spilling** (`tier.rs`, `memory.rs`): reads
+    `VK_EXT_memory_budget`, accounts pure `DEVICE_LOCAL` allocations via
+    `core::Budget`, and redirects over-budget plain allocations (or
+    post-`VK_ERROR_OUT_OF_DEVICE_MEMORY` failures) to a host-visible coherent
+    memory type on a non-device-local heap. Requirement queries are observed,
+    never rewritten; if any resource forbids the fallback type, pre-emptive
+    spilling switches off automatically.
+  - **Usage tracking** (`tracker.rs`, `track.rs`), **sparse migration**
+    (`sparse/`), and **safety nets** (`safety.rs`): detailed below.
+- `crates/testapp` (`vkpager-testapp`): deterministic CPU simulator
+  (`sim.rs`, `stats.rs`) and capped real-GPU harnesses (`gpu.rs` `gpu-probe`,
+  `bench.rs` `gpu-bench`, `soak.rs` `gpu-soak`, `compat.rs` `gpu-compat`).
+- `xtask`: `cargo xtask check`, `gpu-tests`, and `soak [secs]`.
 
 ## Usage tracking (M5)
 
-In `tier` mode every device also gets a `Tracker` (`crates/layer/src/tracker.rs`,
-pure, unit-tested) fed by hooks in `track.rs`. Hooks forward the call unchanged
-and record afterwards, behind `catch_unwind`.
+In `tier` and `sparse` modes every tiered device gets a `Tracker`
+(`crates/layer/src/tracker.rs`, pure, unit-tested) fed by hooks in `track.rs`.
+Hooks forward the call unchanged (via `DeviceData::track_next`, even on
+pass-through devices) and record afterwards, behind `catch_unwind`.
 
 Signal: per `vkQueueSubmit`, the set of `VkDeviceMemory` objects reachable from the
 submitted command buffers, via buffers/images bound to them:
 
-- descriptor sets (writes, copies, update templates), push descriptors
-- vertex/index/indirect buffers, transfers (copy/blit/resolve/clear/fill/update, incl. 1.3 `*2` forms)
+- descriptor sets (writes, copies, update templates), push descriptors, and
+  push-descriptor templates (incl. Vulkan 1.4 core and `KHR` aliases)
+- vertex/index/indirect buffers (incl. `vkCmdDraw*IndirectCount` core and `KHR`),
+  transfers (copy/blit/resolve/clear/fill/update, incl. 1.3 `*2` forms)
 - render pass framebuffers, imageless attachments, dynamic rendering attachments
 - secondary command buffers (up to depth 4); resets/frees drop references
 
@@ -28,9 +62,10 @@ pinned (BDA usage or address taken, external memory/DRM modifier, any non-trivia
 so they are never tracked (and never move).
 
 **Not observed (gaps):** acceleration structures, transform feedback, conditional
-rendering, query-result copies, push-descriptor templates, `vkCmdDraw*IndirectCount`
-KHR/AMD aliases, descriptor-buffer, sparse binds. Memory touched only that way looks
-unused, so eviction must not rely on this signal alone (decision for M6/M7).
+rendering, query-result copies, `vkCmdDraw*IndirectCountAMD` aliases,
+per-resource reads inside `VK_EXT_descriptor_buffer` (covered conservatively by
+the M8 sync guard below), and external sparse binds. Memory touched only that
+way looks unused, so eviction must not rely on this signal alone.
 
 `VKPAGER_TRACE=file` writes the access stream; `vkpager_core::replay` feeds it
 into the policy deterministically.
