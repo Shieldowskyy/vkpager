@@ -60,3 +60,36 @@ chunk *k* in submit *k*; the trace shows exactly one distinct memory object per
 submit, and replaying it into the policy (pools smaller than the working set)
 evicts and promotes with invariants intact. The same trace and a vkcube trace
 are committed as fixtures for `core/tests/replay.rs`.
+
+## Sparse migration benchmark on the primary machine (M6, measured)
+
+RTX 3060 Ti, proprietary driver `620.85.02`, Wayland desktop. `VK_LAYER_KHRONOS_validation`
+is not installed on this host, so validation-layer sync checking was not run here.
+Hardware finding:
+
+- Sparse 2D `OPTIMAL` images report `memoryTypeBits = 0x3` (both `memoryTypes[1]`
+  VRAM and `memoryTypes[0]` pinned host RAM on heap 1).
+- Sparse buffers report `memoryTypeBits = 0x2` (VRAM only), so `sparse` mode
+  runs in hybrid configuration: sparse 2D optimal images (including mip tails)
+  page asynchronously between VRAM and host RAM, while non-sparse buffers spill
+  to `memoryTypes[3]` when over budget.
+- `vkcube` requests a Vulkan 1.0 instance API, so `sparse` mode gracefully falls
+  back to `tier` mode.
+
+Workload: `vkpager-testapp gpu-bench --working-set-mib 96 --frames 120`
+(1 pinned 1024x1024 RT, 17 x 1024x1024 RGBA8 2D textures — 9 with 10-level mip
+chains and opaque mip tails — 5 x 4 MiB buffers + 4 MiB scratch; virtual VRAM
+pool capped at `64 MiB` via `VKPAGER_VRAM_LIMIT_MB=64`, i.e. ~1.5x overcommit;
+every buffer and texture mip 0 + mip tail verified bit-exact after the loop):
+
+| mode | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | hitches | migrated | verified |
+|------|----------|----------|----------|----------|---------|----------|----------|
+| off (no layer) | 0.105 | 0.114 | 0.129 | 0.219 | 1 | 0 B | yes |
+| tier (64 MiB cap) | 0.114 | 0.126 | 0.267 | 0.272 | 3 | 0 B | yes |
+| sparse (64 MiB cap) | 2.674 | 3.372 | 3.485 | 3.545 | 0 | 105.4 MiB (108 batches) | yes |
+
+In `sparse` mode, all 6 non-sparse 4 MiB buffers spilled to host memory type 3,
+4 VRAM slabs + 2 host slabs were allocated, tracking overhead was 623 ns/call
+(10.4 us/submit), and teardown reported 0 live allocations / 0 leaked pages.
+In `cargo xtask gpu-tests` (`--frames 90`), `sparse` likewise completed with
+`p50=2.824 ms`, `p95=3.366 ms`, `p99=3.563 ms`, `hitches=0`, `verified_ok=true`.

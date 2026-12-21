@@ -1,0 +1,1279 @@
+//! Sparse-backed page migration engine (milestone M6).
+//!
+//! Coordinates capability detection, `vkCreateDevice` augmentation, lazy
+//! 64 KiB page slab arenas, virtual `VkDeviceMemory` handles, timeline-
+//! semaphore synchronization, and the background migration worker.
+
+pub mod arena;
+pub mod caps;
+pub mod migrate;
+pub mod resource;
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use ash::vk;
+use parking_lot::Mutex;
+use vkpager_core::{AllocId, Clock, Config as CoreConfig, ResourceClass, Tiering};
+
+use crate::config::LayerConfig;
+use crate::memory::cast_fn;
+use crate::registry::InstanceData;
+use crate::sparse::arena::{probe_memory_types, SlabArena, PAGE_SIZE};
+use crate::sparse::caps::{AppQueueCounts, SparseCaps};
+use crate::sparse::migrate::{
+    chunk_moves, execute_batch, run_worker, InitialBind, Migrator, SubmitGate, TimelineFns,
+    WorkerMsg, REBALANCE_BUDGET,
+};
+use crate::sparse::resource::{
+    buffer_page_count, build_image_blocks, clear_dedicated_requirements, is_buffer_eligible,
+    is_image_eligible, make_vmem_handle, SparseKind, SparseResource, VirtualMem,
+};
+use crate::tier::Tier;
+use crate::tracker::SubmitAccess;
+
+struct MonotonicClock(Instant);
+
+impl Clock for MonotonicClock {
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.0.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+/// Optional physical-device / device functions used by sparse image creation.
+#[derive(Clone, Copy)]
+pub struct SparseFns {
+    get_img_sparse_reqs: vk::PFN_vkGetImageSparseMemoryRequirements,
+    get_pd_img_fmt_props: vk::PFN_vkGetPhysicalDeviceImageFormatProperties,
+    get_pd_sparse_img_fmt_props: vk::PFN_vkGetPhysicalDeviceSparseImageFormatProperties,
+}
+
+impl SparseFns {
+    fn resolve(
+        instance: &InstanceData,
+        gdpa: vk::PFN_vkGetDeviceProcAddr,
+        device: vk::Device,
+    ) -> Option<Self> {
+        // SAFETY: valid device/instance handles and NUL-terminated names.
+        unsafe {
+            let get_img_sparse_reqs =
+                cast_fn(gdpa(device, c"vkGetImageSparseMemoryRequirements".as_ptr()))?;
+            let get_pd_img_fmt_props = cast_fn((instance.next_get_instance_proc_addr)(
+                instance.instance.handle(),
+                c"vkGetPhysicalDeviceImageFormatProperties".as_ptr(),
+            ))?;
+            let get_pd_sparse_img_fmt_props = cast_fn((instance.next_get_instance_proc_addr)(
+                instance.instance.handle(),
+                c"vkGetPhysicalDeviceSparseImageFormatProperties".as_ptr(),
+            ))?;
+            Some(Self {
+                get_img_sparse_reqs,
+                get_pd_img_fmt_props,
+                get_pd_sparse_img_fmt_props,
+            })
+        }
+    }
+}
+
+/// Lock 1 state: owns `Tiering`, `SlabArena`, virtual memories, and sparse resources.
+pub struct EngineState {
+    pub tiering: Tiering,
+    pub arena: SlabArena,
+    pub vram_limit_pages: u64,
+    pub host_limit_pages: u64,
+    pub pinned_vram_bytes: u64,
+    pub vmems: HashMap<u64, VirtualMem>,
+    pub resources: HashMap<AllocId, SparseResource>,
+    pub pending_buffers: HashMap<u64, SparseResource>,
+    pub pending_images: HashMap<u64, SparseResource>,
+    pub buffer_to_alloc: HashMap<u64, AllocId>,
+    pub image_to_alloc: HashMap<u64, AllocId>,
+    /// Tracks mip-tail bytes per alloc so freeing releases the pinned reservation.
+    pub mip_tail_bytes: HashMap<AllocId, u64>,
+}
+
+impl EngineState {
+    fn recompute_limits(&mut self) {
+        let pinned_pages = self.pinned_vram_bytes.div_ceil(PAGE_SIZE);
+        let eff_vram = self.vram_limit_pages.saturating_sub(pinned_pages);
+        self.tiering.set_limits(eff_vram, self.host_limit_pages);
+    }
+}
+
+/// Per-device sparse migration engine.
+pub struct SparseEngine {
+    pub physical_device: vk::PhysicalDevice,
+    pub sparse_buffers: bool,
+    pub sparse_images: bool,
+    pub sparse_min_bytes: u64,
+    pub app_queues: AppQueueCounts,
+    pub fns: Option<SparseFns>,
+    pub migrator: Migrator,
+    /// Lock 1: always lock before `submit_gate`.
+    pub state: Mutex<EngineState>,
+    /// Lock 2: serializes `vkQueueSubmit`, `vkQueueBindSparse`, and `vkDeviceWaitIdle`.
+    pub submit_gate: Mutex<SubmitGate>,
+    vmem_seq: AtomicU64,
+    worker_tx: Mutex<Option<mpsc::Sender<WorkerMsg>>>,
+    worker_handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SparseEngine {
+    /// Initializes the sparse engine after `create_augmented_device` succeeded.
+    /// Returns `None` to fall back gracefully to M4 `tier` mode.
+    ///
+    /// # Safety
+    /// `device`, `fp`, and `instance` must be valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn new(
+        cfg: &LayerConfig,
+        instance: &InstanceData,
+        pd: vk::PhysicalDevice,
+        device: vk::Device,
+        fp: ash::DeviceFnV1_0,
+        gdpa: vk::PFN_vkGetDeviceProcAddr,
+        caps: &SparseCaps,
+        app_queues: AppQueueCounts,
+        tier: &Tier,
+    ) -> Option<Arc<Self>> {
+        let tl = TimelineFns::resolve(gdpa, device).or_else(|| {
+            log::info!("timeline semaphore functions missing; falling back to tier");
+            None
+        })?;
+        // SAFETY: valid physical device.
+        let mem_props = unsafe { instance.instance.get_physical_device_memory_properties(pd) };
+        let probed = unsafe {
+            probe_memory_types(
+                device,
+                &fp,
+                &mem_props,
+                caps.sparse_buffers,
+                caps.sparse_images,
+            )
+        }
+        .or_else(|| {
+            log::info!("no compatible sparse memory types found; falling back to tier");
+            None
+        })?;
+        let scratch_type = probed.scratch_type.or_else(|| {
+            log::info!("no host-visible scratch memory type found; falling back to tier");
+            None
+        })?;
+
+        let migrator = unsafe { Migrator::new(device, fp, tl, &caps.queues, scratch_type) }
+            .map_err(|e| {
+                log::warn!("failed to create sparse migrator ({e:?}); falling back to tier");
+            })
+            .ok()?;
+
+        let vram_limit_pages = (tier.vram_limit_bytes() / PAGE_SIZE).max(1);
+        let host_limit_pages = (tier.host_limit_bytes() / PAGE_SIZE).max(1);
+        let core_cfg = CoreConfig {
+            page_size: PAGE_SIZE,
+            vram_pages: vram_limit_pages,
+            host_pages: host_limit_pages,
+            use_window: 8,
+        };
+        let tiering = Tiering::new(&core_cfg, Box::new(MonotonicClock(Instant::now())));
+        let fns = SparseFns::resolve(instance, gdpa, device);
+        let sparse_buffers = probed.sparse_buffers;
+        let sparse_images = probed.sparse_images && fns.is_some();
+        if !sparse_buffers && !sparse_images {
+            log::info!("no usable sparse resource class after probing; falling back to tier");
+            // SAFETY: device is unused so far; destroy migrator before returning None.
+            unsafe { migrator.destroy() };
+            return None;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let engine = Arc::new(Self {
+            physical_device: pd,
+            sparse_buffers,
+            sparse_images,
+            sparse_min_bytes: cfg.sparse_min_kb.saturating_mul(1024),
+            app_queues,
+            fns,
+            migrator,
+            state: Mutex::new(EngineState {
+                tiering,
+                arena: SlabArena::new(&probed),
+                vram_limit_pages,
+                host_limit_pages,
+                pinned_vram_bytes: 0,
+                vmems: HashMap::new(),
+                resources: HashMap::new(),
+                pending_buffers: HashMap::new(),
+                pending_images: HashMap::new(),
+                buffer_to_alloc: HashMap::new(),
+                image_to_alloc: HashMap::new(),
+                mip_tail_bytes: HashMap::new(),
+            }),
+            submit_gate: Mutex::new(SubmitGate::new()),
+            vmem_seq: AtomicU64::new(1),
+            worker_tx: Mutex::new(Some(tx)),
+            worker_handle: Mutex::new(None),
+        });
+
+        let worker_engine = Arc::clone(&engine);
+        match std::thread::Builder::new()
+            .name("vkpager-migrate".into())
+            .spawn(move || run_worker(rx, worker_engine))
+        {
+            Ok(h) => {
+                *engine.worker_handle.lock() = Some(h);
+            }
+            Err(e) => {
+                log::warn!("failed to spawn migration worker ({e}); falling back to tier");
+                // SAFETY: device is unused so far; destroy migrator before returning None.
+                unsafe { engine.migrator.destroy() };
+                return None;
+            }
+        }
+
+        log::info!(
+            "sparse mode active: buffers={}, images={}, vram_pool={} MiB, host_pool={} MiB, vram_type={}, host_type={}, transfer_q={:?}, sparse_q={:?}",
+            engine.sparse_buffers,
+            engine.sparse_images,
+            (vram_limit_pages * PAGE_SIZE) >> 20,
+            (host_limit_pages * PAGE_SIZE) >> 20,
+            probed.vram_type,
+            probed.host_type,
+            caps.queues.transfer,
+            caps.queues.sparse,
+        );
+        Some(engine)
+    }
+
+    /// Returns whether `(family, flags, index)` is a hidden layer-owned queue.
+    #[must_use]
+    pub fn is_hidden_queue(
+        &self,
+        family: u32,
+        flags: vk::DeviceQueueCreateFlags,
+        index: u32,
+    ) -> bool {
+        let count = self.app_queues.get(&(family, flags)).copied().unwrap_or(0);
+        index >= count
+    }
+
+    /// Returns whether a buffer is sparse-managed (pending bind or already bound).
+    #[must_use]
+    pub fn is_sparse_buffer(&self, raw: u64) -> bool {
+        let st = self.state.lock();
+        st.pending_buffers.contains_key(&raw) || st.buffer_to_alloc.contains_key(&raw)
+    }
+
+    /// Returns whether an image is sparse-managed (pending bind or already bound).
+    #[must_use]
+    pub fn is_sparse_image(&self, raw: u64) -> bool {
+        let st = self.state.lock();
+        st.pending_images.contains_key(&raw) || st.image_to_alloc.contains_key(&raw)
+    }
+
+    /// Clears dedicated-allocation hints for sparse resources in `requirements2`.
+    ///
+    /// # Safety
+    /// `out` must be a valid `VkMemoryRequirements2` pointer.
+    pub unsafe fn adjust_buffer_requirements2(
+        &self,
+        buf: u64,
+        out: *mut vk::MemoryRequirements2<'_>,
+    ) {
+        if self.is_sparse_buffer(buf) {
+            unsafe { clear_dedicated_requirements(out) };
+        }
+    }
+
+    /// Clears dedicated-allocation hints for sparse images in `requirements2`.
+    ///
+    /// # Safety
+    /// `out` must be a valid `VkMemoryRequirements2` pointer.
+    pub unsafe fn adjust_image_requirements2(
+        &self,
+        img: u64,
+        out: *mut vk::MemoryRequirements2<'_>,
+    ) {
+        if self.is_sparse_image(img) {
+            unsafe { clear_dedicated_requirements(out) };
+        }
+    }
+
+    /// Attempts to create an eligible buffer with `SPARSE_BINDING | SPARSE_RESIDENCY`.
+    /// Returns `Some(vk::Result)` if handled; `None` means forward unmodified.
+    ///
+    /// # Safety
+    /// Called by the `vkCreateBuffer` hook with valid arguments.
+    pub unsafe fn create_buffer(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        info: *const vk::BufferCreateInfo<'_>,
+        alloc: *const vk::AllocationCallbacks<'_>,
+        out: *mut vk::Buffer,
+    ) -> Option<vk::Result> {
+        if !self.sparse_buffers || info.is_null() {
+            return None;
+        }
+        // SAFETY: `info` is valid for this call.
+        let orig = unsafe { &*info };
+        if !is_buffer_eligible(orig, self.sparse_min_bytes) {
+            return None;
+        }
+        let mut sparse_info = *orig;
+        sparse_info.flags |=
+            vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY;
+        sparse_info.usage |= vk::BufferUsageFlags::TRANSFER_SRC;
+        // SAFETY: forwarding modified create info.
+        let res = unsafe { (fp.create_buffer)(device, &sparse_info, alloc, out) };
+        if res != vk::Result::SUCCESS {
+            return None;
+        }
+        let handle = vk::Handle::as_raw(unsafe { *out });
+        let page_count = buffer_page_count(orig.size);
+        let sr = SparseResource {
+            kind: SparseKind::Buffer {
+                handle,
+                size: orig.size,
+                page_count,
+            },
+            alloc_id: None,
+            vmem_handle: None,
+            ready_mig_serial: 0,
+        };
+        self.state.lock().pending_buffers.insert(handle, sr);
+        Some(vk::Result::SUCCESS)
+    }
+
+    /// Attempts to create an eligible 2D image with `SPARSE_BINDING | SPARSE_RESIDENCY`.
+    /// Returns `Some(vk::Result)` if handled; `None` means forward unmodified.
+    ///
+    /// # Safety
+    /// Called by the `vkCreateImage` hook with valid arguments.
+    pub unsafe fn create_image(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        info: *const vk::ImageCreateInfo<'_>,
+        alloc: *const vk::AllocationCallbacks<'_>,
+        out: *mut vk::Image,
+    ) -> Option<vk::Result> {
+        let fns = self.fns?;
+        if !self.sparse_images || info.is_null() {
+            return None;
+        }
+        // SAFETY: `info` is valid for this call.
+        let orig = unsafe { &*info };
+        if !is_image_eligible(orig, self.sparse_min_bytes) {
+            return None;
+        }
+        let sparse_flags = orig.flags
+            | vk::ImageCreateFlags::SPARSE_BINDING
+            | vk::ImageCreateFlags::SPARSE_RESIDENCY;
+        let sparse_usage =
+            orig.usage | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+
+        // Pre-flight check: verify format supports sparse 2D residency and standard color blocks.
+        let mut fmt_props = vk::ImageFormatProperties::default();
+        // SAFETY: valid physical device and format query.
+        let ok = unsafe {
+            (fns.get_pd_img_fmt_props)(
+                self.physical_device,
+                orig.format,
+                orig.image_type,
+                orig.tiling,
+                sparse_usage,
+                sparse_flags,
+                &mut fmt_props,
+            )
+        };
+        if ok != vk::Result::SUCCESS {
+            return None;
+        }
+        let mut sfmt_count = 0u32;
+        unsafe {
+            (fns.get_pd_sparse_img_fmt_props)(
+                self.physical_device,
+                orig.format,
+                orig.image_type,
+                orig.samples,
+                sparse_usage,
+                orig.tiling,
+                &mut sfmt_count,
+                std::ptr::null_mut(),
+            );
+        }
+        if sfmt_count != 1 {
+            return None;
+        }
+        let mut sfmt = vk::SparseImageFormatProperties::default();
+        unsafe {
+            (fns.get_pd_sparse_img_fmt_props)(
+                self.physical_device,
+                orig.format,
+                orig.image_type,
+                orig.samples,
+                sparse_usage,
+                orig.tiling,
+                &mut sfmt_count,
+                &mut sfmt,
+            );
+        }
+        if sfmt.aspect_mask != vk::ImageAspectFlags::COLOR
+            || sfmt
+                .flags
+                .contains(vk::SparseImageFormatFlags::NONSTANDARD_BLOCK_SIZE)
+        {
+            return None;
+        }
+
+        let mut sparse_info = *orig;
+        sparse_info.flags = sparse_flags;
+        sparse_info.usage = sparse_usage;
+        let res = unsafe { (fp.create_image)(device, &sparse_info, alloc, out) };
+        if res != vk::Result::SUCCESS {
+            return None;
+        }
+        let img = unsafe { *out };
+        let handle = vk::Handle::as_raw(img);
+
+        let mut req_count = 0u32;
+        unsafe {
+            (fns.get_img_sparse_reqs)(device, img, &mut req_count, std::ptr::null_mut());
+        }
+        if req_count != 1 {
+            unsafe { (fp.destroy_image)(device, img, alloc) };
+            return None;
+        }
+        let mut sreq = vk::SparseImageMemoryRequirements::default();
+        unsafe {
+            (fns.get_img_sparse_reqs)(device, img, &mut req_count, &mut sreq);
+        }
+        if sreq.image_mip_tail_first_lod == 0 {
+            // Whole image resides in the opaque mip tail; keep it pinned non-sparse.
+            unsafe { (fp.destroy_image)(device, img, alloc) };
+            return None;
+        }
+
+        let mut mreq = vk::MemoryRequirements::default();
+        unsafe { (fp.get_image_memory_requirements)(device, img, &mut mreq) };
+        let blocks = build_image_blocks(
+            orig.extent,
+            orig.mip_levels,
+            orig.array_layers,
+            sreq.image_mip_tail_first_lod,
+            sreq.format_properties.image_granularity,
+        );
+        if blocks.is_empty() {
+            unsafe { (fp.destroy_image)(device, img, alloc) };
+            return None;
+        }
+        let single_mip_tail = sreq
+            .format_properties
+            .flags
+            .contains(vk::SparseImageFormatFlags::SINGLE_MIPTAIL);
+
+        let sr = SparseResource {
+            kind: SparseKind::Image2D {
+                handle,
+                format: orig.format,
+                blocks,
+                mip_tail_first_lod: sreq.image_mip_tail_first_lod,
+                mip_levels: orig.mip_levels,
+                array_layers: orig.array_layers,
+                mip_tail_size: sreq.image_mip_tail_size,
+                mip_tail_offset: sreq.image_mip_tail_offset,
+                mip_tail_stride: sreq.image_mip_tail_stride,
+                single_mip_tail,
+                memory_type_bits: mreq.memory_type_bits,
+                mip_tail_memory: None,
+            },
+            alloc_id: None,
+            vmem_handle: None,
+            ready_mig_serial: 0,
+        };
+        self.state.lock().pending_images.insert(handle, sr);
+        Some(vk::Result::SUCCESS)
+    }
+
+    /// Mints a virtual `VkDeviceMemory` handle for a pure `DEVICE_LOCAL` allocation
+    /// whose `pNext` is empty, priority-only, or dedicated to a sparse resource.
+    ///
+    /// # Safety
+    /// `info` and `out` must be valid.
+    pub unsafe fn try_virtual_allocate(
+        &self,
+        tier: &Tier,
+        info: &vk::MemoryAllocateInfo<'_>,
+        out: *mut vk::DeviceMemory,
+    ) -> bool {
+        if !tier.is_pure_device_local(info.memory_type_index) {
+            return false;
+        }
+        if !unsafe { self.chain_allows_vmem(info.p_next) } {
+            return false;
+        }
+        let seq = self.vmem_seq.fetch_add(1, Ordering::Relaxed);
+        let handle = make_vmem_handle(seq);
+        self.state.lock().vmems.insert(
+            vk::Handle::as_raw(handle),
+            VirtualMem {
+                size: info.allocation_size,
+                memory_type_index: info.memory_type_index,
+                real_backing: None,
+                bound_allocs: Vec::new(),
+            },
+        );
+        unsafe { *out = handle };
+        true
+    }
+
+    unsafe fn chain_allows_vmem(&self, mut next: *const std::ffi::c_void) -> bool {
+        const PRIORITY: vk::StructureType = vk::StructureType::from_raw(1_000_238_001);
+        const DEDICATED: vk::StructureType = vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO;
+        while !next.is_null() {
+            let base = next.cast::<vk::BaseInStructure<'_>>();
+            // SAFETY: valid pNext chain.
+            let (s_type, following) = unsafe { ((*base).s_type, (*base).p_next) };
+            match s_type {
+                s if s == PRIORITY => {}
+                s if s == DEDICATED => {
+                    let ded = unsafe { &*next.cast::<vk::MemoryDedicatedAllocateInfo<'_>>() };
+                    let b = vk::Handle::as_raw(ded.buffer);
+                    let i = vk::Handle::as_raw(ded.image);
+                    let ok =
+                        (b != 0 && self.is_sparse_buffer(b)) || (i != 0 && self.is_sparse_image(i));
+                    if !ok {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+            next = following.cast();
+        }
+        true
+    }
+
+    /// Handles `vkBindBufferMemory` for sparse buffers and/or virtual memory handles.
+    /// Returns `Some(vk::Result)` if handled; `None` means forward unchanged.
+    pub fn bind_buffer(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tier: &Tier,
+        buffer: vk::Buffer,
+        memory: vk::DeviceMemory,
+        offset: vk::DeviceSize,
+    ) -> Option<vk::Result> {
+        let buf_raw = vk::Handle::as_raw(buffer);
+        let mem_raw = vk::Handle::as_raw(memory);
+        if self.is_sparse_buffer(buf_raw) {
+            return Some(self.bind_sparse_resource(true, buf_raw, mem_raw));
+        }
+        if resource::is_vmem(mem_raw) {
+            let mut req = vk::MemoryRequirements::default();
+            // SAFETY: `buffer` is valid.
+            unsafe { (fp.get_buffer_memory_requirements)(device, buffer, &mut req) };
+            let allow_host_spill = (req.memory_type_bits & (1 << tier.fallback_type())) != 0;
+            let real = match self.materialize_vmem(device, fp, tier, mem_raw, allow_host_spill) {
+                Ok(m) => m,
+                Err(e) => return Some(e),
+            };
+            // SAFETY: forwarding non-sparse bind with materialized driver backing.
+            return Some(unsafe { (fp.bind_buffer_memory)(device, buffer, real, offset) });
+        }
+        None
+    }
+
+    /// Handles `vkBindImageMemory` for sparse images and/or virtual memory handles.
+    /// Returns `Some(vk::Result)` if handled; `None` means forward unchanged.
+    pub fn bind_image(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tier: &Tier,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        offset: vk::DeviceSize,
+    ) -> Option<vk::Result> {
+        let img_raw = vk::Handle::as_raw(image);
+        let mem_raw = vk::Handle::as_raw(memory);
+        if self.is_sparse_image(img_raw) {
+            return Some(self.bind_sparse_resource(false, img_raw, mem_raw));
+        }
+        if resource::is_vmem(mem_raw) {
+            let mut req = vk::MemoryRequirements::default();
+            // SAFETY: `image` is valid.
+            unsafe { (fp.get_image_memory_requirements)(device, image, &mut req) };
+            let allow_host_spill = (req.memory_type_bits & (1 << tier.fallback_type())) != 0;
+            let real = match self.materialize_vmem(device, fp, tier, mem_raw, allow_host_spill) {
+                Ok(m) => m,
+                Err(e) => return Some(e),
+            };
+            // SAFETY: forwarding non-sparse bind with materialized driver backing.
+            return Some(unsafe { (fp.bind_image_memory)(device, image, real, offset) });
+        }
+        None
+    }
+
+    fn bind_sparse_resource(&self, is_buffer: bool, raw_res: u64, mem_raw: u64) -> vk::Result {
+        let mut st = self.state.lock();
+        let mut res = if is_buffer {
+            let Some(r) = st.pending_buffers.remove(&raw_res) else {
+                return vk::Result::SUCCESS;
+            };
+            r
+        } else {
+            let Some(r) = st.pending_images.remove(&raw_res) else {
+                return vk::Result::SUCCESS;
+            };
+            r
+        };
+
+        // Allocate pinned VRAM mip tail if the image has one.
+        let mut tail_bytes = 0u64;
+        if let SparseKind::Image2D {
+            mip_levels,
+            mip_tail_first_lod,
+            mip_tail_size,
+            single_mip_tail,
+            array_layers,
+            memory_type_bits,
+            ref mut mip_tail_memory,
+            ..
+        } = res.kind
+        {
+            if mip_levels > mip_tail_first_lod && mip_tail_size > 0 {
+                let total = if single_mip_tail {
+                    mip_tail_size
+                } else {
+                    mip_tail_size.saturating_mul(u64::from(array_layers))
+                };
+                match unsafe {
+                    st.arena.alloc_pinned_vram(
+                        self.migrator.device,
+                        &self.migrator.fp,
+                        total,
+                        memory_type_bits,
+                    )
+                } {
+                    Ok(m) => {
+                        *mip_tail_memory = Some(m);
+                        tail_bytes = total;
+                        st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(total);
+                        st.recompute_limits();
+                    }
+                    Err(e) => {
+                        log::warn!("failed to allocate mip tail ({total} B): {e:?}");
+                        return e;
+                    }
+                }
+            }
+        }
+
+        let pages_needed = res.kind.page_count();
+        let class = if is_buffer {
+            ResourceClass::GeometryBuffer
+        } else {
+            ResourceClass::Texture
+        };
+        let (alloc_id, evictions) =
+            match st.tiering.allocate(pages_needed as u64 * PAGE_SIZE, class) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    log::warn!("sparse tiering allocate failed ({pages_needed} pages): {e}");
+                    if let SparseKind::Image2D {
+                        mip_tail_memory: Some(m),
+                        ..
+                    } = res.kind
+                    {
+                        unsafe {
+                            st.arena
+                                .free_pinned_vram(self.migrator.device, &self.migrator.fp, m);
+                        }
+                        st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_sub(tail_bytes);
+                        st.recompute_limits();
+                    }
+                    return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+                }
+            };
+
+        let pages = match st.tiering.allocation(alloc_id) {
+            Ok(a) => a.pages.clone(),
+            Err(_) => return vk::Result::ERROR_UNKNOWN,
+        };
+        res.alloc_id = Some(alloc_id);
+        if resource::is_vmem(mem_raw) {
+            res.vmem_handle = Some(mem_raw);
+            if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+                vm.bound_allocs.push(alloc_id);
+            }
+        }
+        if tail_bytes > 0 {
+            st.mip_tail_bytes.insert(alloc_id, tail_bytes);
+        }
+        if is_buffer {
+            st.buffer_to_alloc.insert(raw_res, alloc_id);
+        } else {
+            st.image_to_alloc.insert(raw_res, alloc_id);
+        }
+        st.resources.insert(alloc_id, res);
+
+        {
+            let mut g = self.submit_gate.lock();
+            if is_buffer {
+                g.buffer_to_alloc.insert(raw_res, alloc_id);
+            } else {
+                g.image_to_alloc.insert(raw_res, alloc_id);
+                let l = g.image_layouts.get(&raw_res).copied().unwrap_or(0);
+                g.sync.entry(alloc_id).or_default().known_layout = l;
+            }
+        }
+
+        // Realize any eviction moves before binding the new resource.
+        let mut last_m = 0u64;
+        for chunk in chunk_moves(&evictions) {
+            let EngineState {
+                ref mut arena,
+                ref resources,
+                ..
+            } = *st;
+            match execute_batch(
+                &self.migrator,
+                arena,
+                resources,
+                &self.submit_gate,
+                chunk,
+                &[],
+            ) {
+                Ok(m) => {
+                    last_m = last_m.max(m);
+                    if m > 0 {
+                        let _ = self.migrator.wait_counter(self.migrator.mig_timeline, m);
+                    }
+                }
+                Err(e) => {
+                    log::warn!("eviction during bind failed: {e:?}");
+                    return e;
+                }
+            }
+        }
+        // Realize initial bind of the new resource.
+        let init = [InitialBind {
+            alloc: alloc_id,
+            pages,
+        }];
+        let EngineState {
+            ref mut arena,
+            ref resources,
+            ..
+        } = *st;
+        let bind_m = match execute_batch(
+            &self.migrator,
+            arena,
+            resources,
+            &self.submit_gate,
+            &[],
+            &init,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                log::warn!("initial sparse bind failed: {e:?}");
+                return e;
+            }
+        };
+        last_m = last_m.max(bind_m);
+        if let Some(r) = st.resources.get_mut(&alloc_id) {
+            r.ready_mig_serial = last_m;
+        }
+        drop(st);
+        let _ = self
+            .migrator
+            .wait_counter(self.migrator.mig_timeline, last_m);
+        vk::Result::SUCCESS
+    }
+
+    fn materialize_vmem(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tier: &Tier,
+        mem_raw: u64,
+        allow_host_spill: bool,
+    ) -> Result<vk::DeviceMemory, vk::Result> {
+        let (size, mem_type, prefer_host) = {
+            let st = self.state.lock();
+            let vm = st.vmems.get(&mem_raw).ok_or(vk::Result::ERROR_UNKNOWN)?;
+            if let Some(real) = vm.real_backing {
+                return Ok(real);
+            }
+            let vram_used_bytes = st
+                .pinned_vram_bytes
+                .saturating_add(st.tiering.stats().vram_used.saturating_mul(PAGE_SIZE));
+            let vram_cap_bytes = st.vram_limit_pages.saturating_mul(PAGE_SIZE);
+            let prefer_host =
+                allow_host_spill && vram_used_bytes.saturating_add(vm.size) > vram_cap_bytes;
+            (vm.size, vm.memory_type_index, prefer_host)
+        };
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(mem_type);
+        let mut real = vk::DeviceMemory::null();
+        let mut pinned_vram = size;
+
+        let res = if prefer_host && tier.host_reserve(size) {
+            let mut copy = info;
+            copy.memory_type_index = tier.fallback_type();
+            let r = unsafe { (fp.allocate_memory)(device, &copy, std::ptr::null(), &mut real) };
+            if r == vk::Result::SUCCESS {
+                pinned_vram = 0;
+                tier.commit(vk::Handle::as_raw(real), size, crate::tier::Pool::Host);
+                log::info!("spilled non-sparse {} MiB to host memory", size >> 20);
+                r
+            } else {
+                tier.host_release(size);
+                let r2 =
+                    unsafe { (fp.allocate_memory)(device, &info, std::ptr::null(), &mut real) };
+                if r2 == vk::Result::SUCCESS {
+                    tier.commit(vk::Handle::as_raw(real), size, crate::tier::Pool::Vram(0));
+                }
+                r2
+            }
+        } else {
+            let r = unsafe { (fp.allocate_memory)(device, &info, std::ptr::null(), &mut real) };
+            if r == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                && allow_host_spill
+                && tier.host_reserve(size)
+            {
+                let mut copy = info;
+                copy.memory_type_index = tier.fallback_type();
+                let r2 =
+                    unsafe { (fp.allocate_memory)(device, &copy, std::ptr::null(), &mut real) };
+                if r2 == vk::Result::SUCCESS {
+                    pinned_vram = 0;
+                    tier.commit(vk::Handle::as_raw(real), size, crate::tier::Pool::Host);
+                    log::info!(
+                        "spilled non-sparse {} MiB to host memory (after OOM)",
+                        size >> 20
+                    );
+                } else {
+                    tier.host_release(size);
+                }
+                r2
+            } else {
+                if r == vk::Result::SUCCESS {
+                    tier.commit(vk::Handle::as_raw(real), size, crate::tier::Pool::Vram(0));
+                }
+                r
+            }
+        };
+        if res != vk::Result::SUCCESS {
+            return Err(res);
+        }
+        let mut st = self.state.lock();
+        if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+            vm.real_backing = Some(real);
+        }
+        if pinned_vram > 0 {
+            st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(pinned_vram);
+            st.recompute_limits();
+        }
+        Ok(real)
+    }
+
+    /// Cleans up sparse state when a buffer or image is destroyed.
+    pub fn on_destroy_resource(&self, is_buffer: bool, raw: u64) {
+        let (wait_mig, mip_tail) = {
+            let mut st = self.state.lock();
+            if is_buffer {
+                if st.pending_buffers.remove(&raw).is_some() {
+                    return;
+                }
+            } else if st.pending_images.remove(&raw).is_some() {
+                return;
+            }
+            let alloc_opt = if is_buffer {
+                st.buffer_to_alloc.remove(&raw)
+            } else {
+                st.image_to_alloc.remove(&raw)
+            };
+            let Some(alloc_id) = alloc_opt else {
+                return;
+            };
+            let (wait_app, wait_mig) = {
+                let mut g = self.submit_gate.lock();
+                if is_buffer {
+                    g.buffer_to_alloc.remove(&raw);
+                } else {
+                    g.image_to_alloc.remove(&raw);
+                    g.image_layouts.remove(&raw);
+                }
+                let s = g.sync.remove(&alloc_id).unwrap_or_default();
+                (s.last_submitted_serial, s.ready_mig_serial)
+            };
+            if let Ok(a) = st.tiering.allocation(alloc_id) {
+                let pages = a.pages.clone();
+                for p in pages {
+                    st.arena.mark_busy(p.pool, p.page, wait_app, wait_mig);
+                }
+            }
+            let _ = st.tiering.free(alloc_id);
+            let mut tail = None;
+            if let Some(sr) = st.resources.remove(&alloc_id) {
+                if let SparseKind::Image2D {
+                    mip_tail_memory, ..
+                } = sr.kind
+                {
+                    tail = mip_tail_memory;
+                }
+                if let Some(vmh) = sr.vmem_handle {
+                    if let Some(vm) = st.vmems.get_mut(&vmh) {
+                        vm.bound_allocs.retain(|&id| id != alloc_id);
+                    }
+                }
+            }
+            if let Some(bytes) = st.mip_tail_bytes.remove(&alloc_id) {
+                st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_sub(bytes);
+                st.recompute_limits();
+            }
+            (wait_mig, tail)
+        };
+        if wait_mig > 0 {
+            let _ = self
+                .migrator
+                .wait_counter(self.migrator.mig_timeline, wait_mig);
+        }
+        if let Some(mem) = mip_tail {
+            unsafe {
+                (self.migrator.fp.free_memory)(self.migrator.device, mem, std::ptr::null());
+            }
+        }
+    }
+
+    /// Handles `vkFreeMemory` for a virtual handle. Returns `true` if handled.
+    pub fn free_memory(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tier: &Tier,
+        memory: vk::DeviceMemory,
+        alloc: *const vk::AllocationCallbacks<'_>,
+    ) -> bool {
+        let raw = vk::Handle::as_raw(memory);
+        if !resource::is_vmem(raw) {
+            return false;
+        }
+        let vm = self.state.lock().vmems.remove(&raw);
+        if let Some(vm) = vm {
+            if let Some(real) = vm.real_backing {
+                let real_raw = vk::Handle::as_raw(real);
+                if let Some(crate::tier::Pool::Vram(_)) = tier.pool_of(real_raw) {
+                    let mut st = self.state.lock();
+                    st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_sub(vm.size);
+                    st.recompute_limits();
+                }
+                tier.release_handle(real_raw);
+                unsafe { (fp.free_memory)(device, real, alloc) };
+            }
+        }
+        true
+    }
+
+    /// Returns committed byte count for a virtual handle, if `memory` is `vmem`.
+    #[must_use]
+    pub fn memory_commitment(&self, memory: vk::DeviceMemory) -> Option<u64> {
+        let raw = vk::Handle::as_raw(memory);
+        if !resource::is_vmem(raw) {
+            return None;
+        }
+        Some(self.state.lock().vmems.get(&raw).map_or(0, |v| v.size))
+    }
+
+    /// Wraps `vkQueueSubmit` with timeline waits (for migrated resources) and
+    /// signals (`app_timeline`), then notifies the background worker.
+    ///
+    /// # Safety
+    /// Caller passes valid `vkQueueSubmit` arguments.
+    pub unsafe fn wrap_queue_submit(
+        &self,
+        next: vk::PFN_vkQueueSubmit,
+        queue: vk::Queue,
+        count: u32,
+        submits: *const vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+        access: &SubmitAccess,
+    ) -> vk::Result {
+        let (app_serial, touched) = {
+            let mut g = self.submit_gate.lock();
+            for &(img, layout) in &access.image_layouts {
+                g.image_layouts.insert(img, layout);
+                if let Some(&id) = g.image_to_alloc.get(&img) {
+                    g.sync.entry(id).or_default().known_layout = layout;
+                }
+            }
+            let mut touched_set = Vec::new();
+            for &b in &access.buffers {
+                if let Some(&id) = g.buffer_to_alloc.get(&b) {
+                    touched_set.push(id);
+                }
+            }
+            for &i in &access.images {
+                if let Some(&id) = g.image_to_alloc.get(&i) {
+                    touched_set.push(id);
+                }
+            }
+            let (_, needed_mig) = g.wait_serials(&touched_set);
+            let cur_mig = self.migrator.query_counter(self.migrator.mig_timeline);
+
+            g.app_serial += 1;
+            let serial = g.app_serial;
+            log::trace!(
+                "wrap_queue_submit: serial={serial}, touched={}, needed_mig={needed_mig}(cur={cur_mig})",
+                touched_set.len()
+            );
+            for &id in &touched_set {
+                g.sync.entry(id).or_default().last_submitted_serial = serial;
+            }
+
+            let orig = if submits.is_null() || count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(submits, count as usize) }
+            };
+
+            let mut wrapped: Vec<vk::SubmitInfo<'_>> = Vec::with_capacity(orig.len() + 2);
+            let wait_sems = [self.migrator.mig_timeline];
+            let wait_vals = [needed_mig];
+            let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
+            let mut wait_tl =
+                vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_vals);
+            if needed_mig > cur_mig {
+                wrapped.push(
+                    vk::SubmitInfo::default()
+                        .push_next(&mut wait_tl)
+                        .wait_semaphores(&wait_sems)
+                        .wait_dst_stage_mask(&wait_stages),
+                );
+            }
+            wrapped.extend_from_slice(orig);
+
+            let sig_sems = [self.migrator.app_timeline];
+            let sig_vals = [serial];
+            let mut sig_tl =
+                vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
+            wrapped.push(
+                vk::SubmitInfo::default()
+                    .push_next(&mut sig_tl)
+                    .signal_semaphores(&sig_sems),
+            );
+
+            let res = unsafe {
+                next(
+                    queue,
+                    u32::try_from(wrapped.len()).unwrap_or(0),
+                    wrapped.as_ptr(),
+                    fence,
+                )
+            };
+            if res != vk::Result::SUCCESS {
+                return res;
+            }
+            (serial, touched_set)
+        };
+
+        if !touched.is_empty() {
+            if let Some(tx) = self.worker_tx.lock().as_ref() {
+                let _ = tx.send(WorkerMsg::Submit {
+                    serial: app_serial,
+                    touched,
+                });
+            }
+        }
+        vk::Result::SUCCESS
+    }
+
+    /// Wraps `vkQueueSubmit2` / `KHR` with timeline waits and signals.
+    ///
+    /// # Safety
+    /// Caller passes valid `vkQueueSubmit2` arguments.
+    pub unsafe fn wrap_queue_submit2(
+        &self,
+        next: vk::PFN_vkQueueSubmit2,
+        queue: vk::Queue,
+        count: u32,
+        submits: *const vk::SubmitInfo2<'_>,
+        fence: vk::Fence,
+        access: &SubmitAccess,
+    ) -> vk::Result {
+        let (app_serial, touched) = {
+            let mut g = self.submit_gate.lock();
+            for &(img, layout) in &access.image_layouts {
+                g.image_layouts.insert(img, layout);
+                if let Some(&id) = g.image_to_alloc.get(&img) {
+                    g.sync.entry(id).or_default().known_layout = layout;
+                }
+            }
+            let mut touched_set = Vec::new();
+            for &b in &access.buffers {
+                if let Some(&id) = g.buffer_to_alloc.get(&b) {
+                    touched_set.push(id);
+                }
+            }
+            for &i in &access.images {
+                if let Some(&id) = g.image_to_alloc.get(&i) {
+                    touched_set.push(id);
+                }
+            }
+            let (_, needed_mig) = g.wait_serials(&touched_set);
+            let cur_mig = self.migrator.query_counter(self.migrator.mig_timeline);
+
+            g.app_serial += 1;
+            let serial = g.app_serial;
+            log::trace!(
+                "wrap_queue_submit: serial={serial}, touched={}, needed_mig={needed_mig}(cur={cur_mig})",
+                touched_set.len()
+            );
+            for &id in &touched_set {
+                g.sync.entry(id).or_default().last_submitted_serial = serial;
+            }
+
+            let orig = if submits.is_null() || count == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(submits, count as usize) }
+            };
+
+            let mut wrapped: Vec<vk::SubmitInfo2<'_>> = Vec::with_capacity(orig.len() + 2);
+            let wait_info = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.migrator.mig_timeline)
+                .value(needed_mig)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            if needed_mig > cur_mig {
+                wrapped.push(vk::SubmitInfo2::default().wait_semaphore_infos(&wait_info));
+            }
+            wrapped.extend_from_slice(orig);
+
+            let sig_info = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.migrator.app_timeline)
+                .value(serial)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            wrapped.push(vk::SubmitInfo2::default().signal_semaphore_infos(&sig_info));
+
+            let res = unsafe {
+                next(
+                    queue,
+                    u32::try_from(wrapped.len()).unwrap_or(0),
+                    wrapped.as_ptr(),
+                    fence,
+                )
+            };
+            if res != vk::Result::SUCCESS {
+                return res;
+            }
+            (serial, touched_set)
+        };
+
+        if !touched.is_empty() {
+            if let Some(tx) = self.worker_tx.lock().as_ref() {
+                let _ = tx.send(WorkerMsg::Submit {
+                    serial: app_serial,
+                    touched,
+                });
+            }
+        }
+        vk::Result::SUCCESS
+    }
+
+    /// Processes queued submits on the background worker thread and executes
+    /// resulting promotion/eviction batches.
+    pub fn process_submits(&self, submits: &[(u64, Vec<AllocId>)]) {
+        let mut last_m = 0u64;
+        {
+            let mut st = self.state.lock();
+            for (serial, touched) in submits {
+                if st.tiering.begin_submit(*serial).is_err() {
+                    continue;
+                }
+                for &id in touched {
+                    let _ = st.tiering.touch(id);
+                }
+            }
+            let moves = st.tiering.rebalance(REBALANCE_BUDGET);
+            for chunk in chunk_moves(&moves) {
+                let EngineState {
+                    ref mut arena,
+                    ref resources,
+                    ..
+                } = *st;
+                match execute_batch(
+                    &self.migrator,
+                    arena,
+                    resources,
+                    &self.submit_gate,
+                    chunk,
+                    &[],
+                ) {
+                    Ok(m) => {
+                        last_m = last_m.max(m);
+                        // Wait before reusing cmd_pre / cmd_post for the next chunk.
+                        if m > 0 {
+                            let _ = self.migrator.wait_counter(self.migrator.mig_timeline, m);
+                        }
+                    }
+                    Err(e) => {
+                        log::warn!("migration batch failed: {e:?}");
+                        break;
+                    }
+                }
+            }
+            for m in &moves {
+                if let Some(r) = st.resources.get_mut(&m.alloc) {
+                    r.ready_mig_serial = r.ready_mig_serial.max(last_m);
+                }
+            }
+        }
+        if last_m > 0 {
+            let _ = self
+                .migrator
+                .wait_counter(self.migrator.mig_timeline, last_m);
+        }
+    }
+
+    /// Shuts down the worker, waits for device idle, logs stats, and destroys
+    /// all layer-owned Vulkan resources.
+    ///
+    /// # Safety
+    /// Called once during `vkDestroyDevice` before forwarding destroy to the driver.
+    pub unsafe fn shutdown(&self) {
+        if let Some(tx) = self.worker_tx.lock().take() {
+            let _ = tx.send(WorkerMsg::Shutdown);
+        }
+        if let Some(handle) = self.worker_handle.lock().take() {
+            let _ = handle.join();
+        }
+        let mut st = self.state.lock();
+        let _g = self.submit_gate.lock();
+        // SAFETY: worker stopped; serialize device idle before freeing GPU objects.
+        unsafe {
+            let _ = (self.migrator.fp.device_wait_idle)(self.migrator.device);
+        }
+        let stats = st.tiering.stats();
+        let (v_slabs, h_slabs) = st.arena.slab_counts();
+        let migrated = self.migrator.migrated_bytes.load(Ordering::Relaxed);
+        let batches = self.migrator.batches.load(Ordering::Relaxed);
+        log::info!(
+            "sparse shutdown: migrated {migrated} bytes in {batches} batches; slabs vram={v_slabs}, host={h_slabs}; pages vram={}/{} host={}/{}",
+            stats.vram_used,
+            stats.vram_limit,
+            stats.host_used,
+            stats.host_limit,
+        );
+        unsafe {
+            st.arena.destroy(self.migrator.device, &self.migrator.fp);
+            self.migrator.destroy();
+        }
+    }
+}

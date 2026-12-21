@@ -3,6 +3,7 @@
 //! Default mode is a deterministic simulation that never touches the GPU.
 //! `gpu-probe` is a small, hard-capped real allocation probe.
 
+mod bench;
 mod gpu;
 mod sim;
 mod stats;
@@ -107,10 +108,49 @@ fn gpu_probe(args: &[String]) -> std::process::ExitCode {
     }
 }
 
+fn gpu_bench(args: &[String]) -> std::process::ExitCode {
+    let mut cfg = bench::BenchArgs {
+        working_set_mib: 96,
+        frames: 120,
+    };
+    let mut it = args.iter();
+    while let Some(flag) = it.next() {
+        let value = it.next().and_then(|v| v.parse::<u64>().ok());
+        match (flag.as_str(), value) {
+            ("--working-set-mib", Some(v)) => cfg.working_set_mib = v,
+            ("--frames", Some(v)) => cfg.frames = v as usize,
+            _ => {
+                eprintln!(
+                    "usage: vkpager-testapp gpu-bench [--working-set-mib N] [--frames N]\n(hard-capped at {} MiB)",
+                    bench::BENCH_HARD_CAP_MIB
+                );
+                return std::process::ExitCode::FAILURE;
+            }
+        }
+    }
+    match bench::run(&cfg) {
+        Ok(json) => {
+            println!("{json}");
+            if json.contains("\"verified_ok\":true") {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("gpu-probe") {
         return gpu_probe(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("gpu-bench") {
+        return gpu_bench(&args[1..]);
     }
     match parse(&args) {
         Ok(cfg) => {

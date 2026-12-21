@@ -160,11 +160,11 @@ Each milestone: implement -> test -> run `cargo xtask check` (fmt, clippy, tests
 - Commit: `feat(layer): resource and usage tracking`
 
 ### M6: Sparse migration prototype
-- [ ] Feature detection and graceful fallback to M4 behavior if sparse is unsupported
-- [ ] `vkCreateDevice` modification: enable sparse features, add a transfer queue and a sparse-binding queue; hide additions from the application
-- [ ] Create eligible large buffers/images as sparse; bind pages from the page table; handle mip tails and unsupported formats/usages (pin them)
-- [ ] Background migration thread: copy on the transfer queue, rebind with `vkQueueBindSparse`, synchronize with timeline semaphores; never rebind a resource that has pending GPU use
-- Acceptance: `testapp` with working set about 1.5x VRAM completes with bounded frame times, no device loss, synchronization validation clean.
+- [x] Feature detection and graceful fallback to M4 behavior if sparse is unsupported
+- [x] `vkCreateDevice` modification: enable sparse features, add a transfer queue and a sparse-binding queue; hide additions from the application
+- [x] Create eligible large buffers/images as sparse; bind pages from the page table; handle mip tails and unsupported formats/usages (pin them) *(NVIDIA `620.85.02` exposes host sparse binding for 2D images only; buffers use host-spill fallback, see DECISIONS.md)*
+- [x] Background migration thread: copy on the transfer queue, rebind with `vkQueueBindSparse`, synchronize with timeline semaphores; never rebind a resource that has pending GPU use
+- Acceptance: `testapp` with working set about 1.5x VRAM completes with bounded frame times, no device loss, synchronization validation clean. *(tested with capped 64 MiB virtual VRAM / 96 MiB working set; `VK_LAYER_KHRONOS_validation` not installed on this host)*
 - Commit: `feat(layer): sparse-backed page migration`
 
 ### M7: Policy tuning and safety

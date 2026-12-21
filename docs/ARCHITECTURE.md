@@ -34,3 +34,39 @@ unused, so eviction must not rely on this signal alone (decision for M6/M7).
 
 `VKPAGER_TRACE=file` writes the access stream; `vkpager_core::replay` feeds it
 into the policy deterministically.
+
+## Sparse migration (M6)
+
+In `VKPAGER_MODE=sparse`, `crates/layer/src/sparse/` layers asynchronous
+64 KiB page migration on top of `vkpager_core::Tiering`:
+
+- `caps.rs`: checks Vulkan 1.1+, `sparseBinding`, `sparseResidencyBuffer` /
+  `sparseResidencyImage2D`, and `timelineSemaphore` (1.2 core or
+  `VK_KHR_timeline_semaphore`). Picks private transfer and sparse-binding
+  queue slots (preferring a spare slot in the app's graphics/compute family
+  for transfers, and a dedicated `TRANSFER | SPARSE_BINDING` family for
+  `vkQueueBindSparse`), patches `vkCreateDevice` without altering caller
+  structs permanently, retries unmodified on failure (fail open), and hides
+  added queues in `vkGetDeviceQueue(2)`.
+- `arena.rs`: probes sparse buffer and sparse 2D `OPTIMAL` image
+  `memoryTypeBits` independently. Allocates 16 MiB (256 × 64 KiB) slabs lazily
+  for VRAM and host pools, plus pinned VRAM for opaque image mip tails. Tracks
+  per-page GPU busy serials so recycled pages are never overwritten early.
+- `resource.rs`: eligibility rules for large buffers (excludes BDA and UBO)
+  and 2D `OPTIMAL` color images (excludes attachments, non-standard block
+  sizes, mip-tail-only images). Mints synthetic virtual `VkDeviceMemory`
+  handles (`0xFE56_4B50_...`) for pure `DEVICE_LOCAL` allocations; non-sparse
+  resources bound to a virtual handle lazily materialize real backing memory
+  (spilling buffers to host RAM when over budget).
+- `migrate.rs`: coordinates two timeline semaphores (`app_timeline` and
+  `mig_timeline`) with strict lock order (`engine` -> `submit_gate`; never
+  waits under a lock). Copies up to 16 pages per batch through a 1 MiB scratch
+  buffer (`cmd_pre` -> `vkQueueBindSparse` -> `cmd_post`), splitting chunks to
+  avoid intra-batch page-reuse hazards and deduplicating image subresource
+  layout barriers. A background `vkpager-migrate` thread consumes submit
+  notifications and calls `Tiering::rebalance(64)`.
+
+On the NVIDIA proprietary driver (`620.85.02`), sparse 2D `OPTIMAL` images
+support both VRAM (`memoryTypes[1]`) and host RAM (`memoryTypes[0]`), while
+sparse buffers report VRAM only (`memoryTypeBits = 0x2`). The layer therefore
+pages 2D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.

@@ -21,12 +21,17 @@ pub struct NextFns {
     pub buffer_requirements2_khr: Option<vk::PFN_vkGetBufferMemoryRequirements2>,
     pub image_requirements2: Option<vk::PFN_vkGetImageMemoryRequirements2>,
     pub image_requirements2_khr: Option<vk::PFN_vkGetImageMemoryRequirements2>,
+    pub get_device_queue2: Option<vk::PFN_vkGetDeviceQueue2>,
+    pub set_debug_utils_object_name: Option<vk::PFN_vkSetDebugUtilsObjectNameEXT>,
+    pub set_debug_utils_object_tag: Option<vk::PFN_vkSetDebugUtilsObjectTagEXT>,
 }
 
 /// Per-device dispatch data.
 pub struct DeviceData {
     /// Tiering state; `None` means pure pass-through for this device.
     pub tier: Option<crate::tier::Tier>,
+    /// Sparse migration engine; present when `VKPAGER_MODE=sparse` and supported.
+    pub sparse: Option<std::sync::Arc<crate::sparse::SparseEngine>>,
     /// Resource/usage tracking; present exactly when `tier` is.
     pub track: Option<crate::track::Track>,
     /// Entry points of the next layer that our hooks forward to.

@@ -17,11 +17,11 @@ use ash::vk::{self, Handle};
 use parking_lot::Mutex;
 use vkpager_core::{ResourceClass, TraceEvent};
 
-use crate::guard::guard;
+use crate::guard::{guard, guard_opt};
 use crate::memory::{cast_fn, device_data_for};
 use crate::registry::DeviceData;
 use crate::tier::{Pool, Tier};
-use crate::tracker::{Ref, TemplateEntry, Tracker};
+use crate::tracker::{Ref, SubmitAccess, TemplateEntry, Tracker};
 
 /// Submits between two debug-level statistics lines.
 const STATS_EVERY: u64 = 256;
@@ -123,6 +123,10 @@ impl Track {
 
     fn on_submit(&self, cmds: &[u64], tier: Option<&Tier>) {
         let access = self.tracker.submit(cmds);
+        self.record_submit_trace(&access, tier);
+    }
+
+    fn record_submit_trace(&self, access: &SubmitAccess, tier: Option<&Tier>) {
         if self.trace.lock().is_some() {
             for m in access.memories.iter().filter(|m| m.first_seen) {
                 self.write(&TraceEvent::Alloc {
@@ -346,65 +350,409 @@ const OK: vk::Result = vk::Result::SUCCESS;
 type Alloc<'a> = *const vk::AllocationCallbacks<'a>;
 
 // Buffers.
-hook!(create_buffer, CreateBuffer, vk::PFN_vkCreateBuffer,
-    (device: vk::Device, info: *const vk::BufferCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::Buffer) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe {
-        let pinned = chain_has((*info).p_next, &[vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO]);
-        t.tracker.create_buffer((*out).as_raw(), (*info).usage.as_raw(), pinned);
-    } } });
-hook!(destroy_buffer, DestroyBuffer, vk::PFN_vkDestroyBuffer,
-    (device: vk::Device, buffer: vk::Buffer, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_buffer(buffer.as_raw()); });
-hook!(bind_buffer_memory, BindBufferMemory, vk::PFN_vkBindBufferMemory,
-    (device: vk::Device, buffer: vk::Buffer, memory: vk::DeviceMemory, offset: vk::DeviceSize) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { t.tracker.bind_buffer(buffer.as_raw(), memory.as_raw()); } });
+/// Hook for `vkCreateBuffer` (creates eligible buffers as sparse when active).
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn create_buffer(
+    device: vk::Device,
+    info: *const vk::BufferCreateInfo<'_>,
+    alloc: Alloc<'_>,
+    out: *mut vk::Buffer,
+) -> vk::Result {
+    let Some(d) = device_data_for(device) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkCreateBuffer>(Fn::CreateBuffer) }) else {
+        return ERR;
+    };
+    let sparse_res = d.sparse.as_ref().and_then(|s| {
+        guard_opt(|| unsafe { s.create_buffer(device, &d.fp, info, alloc, out) }).flatten()
+    });
+    let res = sparse_res.unwrap_or_else(|| unsafe { next(device, info, alloc, out) });
+    let start = Instant::now();
+    guard((), || {
+        if res == OK {
+            unsafe {
+                let pinned = chain_has(
+                    (*info).p_next,
+                    &[vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO],
+                );
+                t.tracker
+                    .create_buffer((*out).as_raw(), (*info).usage.as_raw(), pinned);
+            }
+        }
+    });
+    t.add_time(start.elapsed());
+    res
+}
+
+/// Hook for `vkDestroyBuffer` (waits/cleans sparse resources before driver destroy).
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn destroy_buffer(
+    device: vk::Device,
+    buffer: vk::Buffer,
+    alloc: Alloc<'_>,
+) {
+    let Some(d) = device_data_for(device) else {
+        return;
+    };
+    let Some(t) = d.track.as_ref() else { return };
+    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkDestroyBuffer>(Fn::DestroyBuffer) }) else {
+        return;
+    };
+    if let Some(s) = d.sparse.as_ref() {
+        guard((), || s.on_destroy_resource(true, buffer.as_raw()));
+    }
+    unsafe { next(device, buffer, alloc) };
+    let start = Instant::now();
+    guard((), || t.tracker.destroy_buffer(buffer.as_raw()));
+    t.add_time(start.elapsed());
+}
+
+/// Hook for `vkBindBufferMemory` (handles sparse buffers and virtual handles).
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn bind_buffer_memory(
+    device: vk::Device,
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    offset: vk::DeviceSize,
+) -> vk::Result {
+    let Some(d) = device_data_for(device) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe {
+        t.next
+            .get::<vk::PFN_vkBindBufferMemory>(Fn::BindBufferMemory)
+    }) else {
+        return ERR;
+    };
+    let sparse_res = match (&d.sparse, &d.tier) {
+        (Some(s), Some(tier)) => {
+            guard_opt(|| s.bind_buffer(device, &d.fp, tier, buffer, memory, offset)).flatten()
+        }
+        _ => None,
+    };
+    let res = sparse_res.unwrap_or_else(|| unsafe { next(device, buffer, memory, offset) });
+    let start = Instant::now();
+    guard((), || {
+        if res == OK {
+            t.tracker.bind_buffer(buffer.as_raw(), memory.as_raw());
+        }
+    });
+    t.add_time(start.elapsed());
+    res
+}
+
 hook!(get_buffer_device_address, GetBufferDeviceAddress, vk::PFN_vkGetBufferDeviceAddress,
     (device: vk::Device, info: *const vk::BufferDeviceAddressInfo<'_>) -> vk::DeviceAddress, 0,
     |d, t, res| { unsafe { t.tracker.pin_buffer((*info).buffer.as_raw()); } });
 
-unsafe fn bind_buffers2(t: &Track, count: u32, infos: *const vk::BindBufferMemoryInfo<'_>) {
-    // SAFETY: the application passes `count` valid infos.
-    for i in unsafe { slice(infos, count) } {
-        t.tracker.bind_buffer(i.buffer.as_raw(), i.memory.as_raw());
-    }
+unsafe fn bind_buffers2(
+    d: &DeviceData,
+    device: vk::Device,
+    next: vk::PFN_vkBindBufferMemory2,
+    t: &Track,
+    count: u32,
+    infos: *const vk::BindBufferMemoryInfo<'_>,
+) -> vk::Result {
+    let entries = unsafe { slice(infos, count) };
+    let has_special = d.sparse.as_ref().is_some_and(|s| {
+        entries.iter().any(|i| {
+            s.is_sparse_buffer(i.buffer.as_raw())
+                || crate::sparse::resource::is_vmem(i.memory.as_raw())
+        })
+    });
+    let res = if has_special {
+        let mut status = OK;
+        if let (Some(s), Some(tier)) = (&d.sparse, &d.tier) {
+            for i in entries {
+                let r = s
+                    .bind_buffer(device, &d.fp, tier, i.buffer, i.memory, i.memory_offset)
+                    .unwrap_or_else(|| unsafe { next(device, 1, i) });
+                if r != OK {
+                    status = r;
+                    break;
+                }
+            }
+        }
+        status
+    } else {
+        unsafe { next(device, count, infos) }
+    };
+    let start = Instant::now();
+    guard((), || {
+        if res == OK {
+            for i in entries {
+                t.tracker.bind_buffer(i.buffer.as_raw(), i.memory.as_raw());
+            }
+        }
+    });
+    t.add_time(start.elapsed());
+    res
 }
-hook!(bind_buffer_memory2, BindBufferMemory2, vk::PFN_vkBindBufferMemory2,
-    (device: vk::Device, count: u32, infos: *const vk::BindBufferMemoryInfo<'_>) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe { bind_buffers2(t, count, infos) } } });
-hook!(bind_buffer_memory2_khr, BindBufferMemory2KHR, vk::PFN_vkBindBufferMemory2,
-    (device: vk::Device, count: u32, infos: *const vk::BindBufferMemoryInfo<'_>) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe { bind_buffers2(t, count, infos) } } });
+
+/// Hook for `vkBindBufferMemory2`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn bind_buffer_memory2(
+    device: vk::Device,
+    count: u32,
+    infos: *const vk::BindBufferMemoryInfo<'_>,
+) -> vk::Result {
+    let Some(d) = device_data_for(device) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe {
+        t.next
+            .get::<vk::PFN_vkBindBufferMemory2>(Fn::BindBufferMemory2)
+    }) else {
+        return ERR;
+    };
+    unsafe { bind_buffers2(&d, device, next, t, count, infos) }
+}
+
+/// Hook for `vkBindBufferMemory2KHR`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn bind_buffer_memory2_khr(
+    device: vk::Device,
+    count: u32,
+    infos: *const vk::BindBufferMemoryInfo<'_>,
+) -> vk::Result {
+    let Some(d) = device_data_for(device) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe {
+        t.next
+            .get::<vk::PFN_vkBindBufferMemory2>(Fn::BindBufferMemory2KHR)
+    }) else {
+        return ERR;
+    };
+    unsafe { bind_buffers2(&d, device, next, t, count, infos) }
+}
+
 hook!(get_buffer_device_address_khr, GetBufferDeviceAddressKHR, vk::PFN_vkGetBufferDeviceAddress,
     (device: vk::Device, info: *const vk::BufferDeviceAddressInfo<'_>) -> vk::DeviceAddress, 0,
     |d, t, res| { unsafe { t.tracker.pin_buffer((*info).buffer.as_raw()); } });
 
 // Images.
-hook!(create_image, CreateImage, vk::PFN_vkCreateImage,
-    (device: vk::Device, info: *const vk::ImageCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::Image) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe {
-        let pinned = chain_has((*info).p_next, &[vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO])
-            || (*info).tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
-        t.tracker.create_image((*out).as_raw(), (*info).usage.as_raw(), pinned);
-    } } });
-hook!(destroy_image, DestroyImage, vk::PFN_vkDestroyImage,
-    (device: vk::Device, image: vk::Image, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_image(image.as_raw()); });
-hook!(bind_image_memory, BindImageMemory, vk::PFN_vkBindImageMemory,
-    (device: vk::Device, image: vk::Image, memory: vk::DeviceMemory, offset: vk::DeviceSize) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { t.tracker.bind_image(image.as_raw(), memory.as_raw()); } });
-
-unsafe fn bind_images2(t: &Track, count: u32, infos: *const vk::BindImageMemoryInfo<'_>) {
-    // SAFETY: the application passes `count` valid infos.
-    for i in unsafe { slice(infos, count) } {
-        if i.memory.as_raw() != 0 {
-            t.tracker.bind_image(i.image.as_raw(), i.memory.as_raw());
+/// Hook for `vkCreateImage` (creates eligible 2D optimal images as sparse when active).
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn create_image(
+    device: vk::Device,
+    info: *const vk::ImageCreateInfo<'_>,
+    alloc: Alloc<'_>,
+    out: *mut vk::Image,
+) -> vk::Result {
+    let Some(d) = device_data_for(device) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkCreateImage>(Fn::CreateImage) }) else {
+        return ERR;
+    };
+    let sparse_res = d.sparse.as_ref().and_then(|s| {
+        guard_opt(|| unsafe { s.create_image(device, &d.fp, info, alloc, out) }).flatten()
+    });
+    let res = sparse_res.unwrap_or_else(|| unsafe { next(device, info, alloc, out) });
+    let start = Instant::now();
+    guard((), || {
+        if res == OK {
+            unsafe {
+                let pinned = chain_has(
+                    (*info).p_next,
+                    &[vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO],
+                ) || (*info).tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
+                t.tracker
+                    .create_image((*out).as_raw(), (*info).usage.as_raw(), pinned);
+            }
         }
-    }
+    });
+    t.add_time(start.elapsed());
+    res
 }
-hook!(bind_image_memory2, BindImageMemory2, vk::PFN_vkBindImageMemory2,
-    (device: vk::Device, count: u32, infos: *const vk::BindImageMemoryInfo<'_>) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe { bind_images2(t, count, infos) } } });
-hook!(bind_image_memory2_khr, BindImageMemory2KHR, vk::PFN_vkBindImageMemory2,
-    (device: vk::Device, count: u32, infos: *const vk::BindImageMemoryInfo<'_>) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe { bind_images2(t, count, infos) } } });
+
+/// Hook for `vkDestroyImage` (waits/cleans sparse resources before driver destroy).
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn destroy_image(
+    device: vk::Device,
+    image: vk::Image,
+    alloc: Alloc<'_>,
+) {
+    let Some(d) = device_data_for(device) else {
+        return;
+    };
+    let Some(t) = d.track.as_ref() else { return };
+    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkDestroyImage>(Fn::DestroyImage) }) else {
+        return;
+    };
+    if let Some(s) = d.sparse.as_ref() {
+        guard((), || s.on_destroy_resource(false, image.as_raw()));
+    }
+    unsafe { next(device, image, alloc) };
+    let start = Instant::now();
+    guard((), || t.tracker.destroy_image(image.as_raw()));
+    t.add_time(start.elapsed());
+}
+
+/// Hook for `vkBindImageMemory` (handles sparse images and virtual handles).
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn bind_image_memory(
+    device: vk::Device,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    offset: vk::DeviceSize,
+) -> vk::Result {
+    let Some(d) = device_data_for(device) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkBindImageMemory>(Fn::BindImageMemory) })
+    else {
+        return ERR;
+    };
+    let sparse_res = match (&d.sparse, &d.tier) {
+        (Some(s), Some(tier)) => {
+            guard_opt(|| s.bind_image(device, &d.fp, tier, image, memory, offset)).flatten()
+        }
+        _ => None,
+    };
+    let res = sparse_res.unwrap_or_else(|| unsafe { next(device, image, memory, offset) });
+    let start = Instant::now();
+    guard((), || {
+        if res == OK {
+            t.tracker.bind_image(image.as_raw(), memory.as_raw());
+        }
+    });
+    t.add_time(start.elapsed());
+    res
+}
+
+unsafe fn bind_images2(
+    d: &DeviceData,
+    device: vk::Device,
+    next: vk::PFN_vkBindImageMemory2,
+    t: &Track,
+    count: u32,
+    infos: *const vk::BindImageMemoryInfo<'_>,
+) -> vk::Result {
+    let entries = unsafe { slice(infos, count) };
+    let has_special = d.sparse.as_ref().is_some_and(|s| {
+        entries.iter().any(|i| {
+            s.is_sparse_image(i.image.as_raw())
+                || crate::sparse::resource::is_vmem(i.memory.as_raw())
+        })
+    });
+    let res = if has_special {
+        let mut status = OK;
+        if let (Some(s), Some(tier)) = (&d.sparse, &d.tier) {
+            for i in entries {
+                let r = if i.memory.as_raw() != 0 {
+                    s.bind_image(device, &d.fp, tier, i.image, i.memory, i.memory_offset)
+                        .unwrap_or_else(|| unsafe { next(device, 1, i) })
+                } else {
+                    unsafe { next(device, 1, i) }
+                };
+                if r != OK {
+                    status = r;
+                    break;
+                }
+            }
+        }
+        status
+    } else {
+        unsafe { next(device, count, infos) }
+    };
+    let start = Instant::now();
+    guard((), || {
+        if res == OK {
+            for i in entries {
+                if i.memory.as_raw() != 0 {
+                    t.tracker.bind_image(i.image.as_raw(), i.memory.as_raw());
+                }
+            }
+        }
+    });
+    t.add_time(start.elapsed());
+    res
+}
+
+/// Hook for `vkBindImageMemory2`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn bind_image_memory2(
+    device: vk::Device,
+    count: u32,
+    infos: *const vk::BindImageMemoryInfo<'_>,
+) -> vk::Result {
+    let Some(d) = device_data_for(device) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe {
+        t.next
+            .get::<vk::PFN_vkBindImageMemory2>(Fn::BindImageMemory2)
+    }) else {
+        return ERR;
+    };
+    unsafe { bind_images2(&d, device, next, t, count, infos) }
+}
+
+/// Hook for `vkBindImageMemory2KHR`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn bind_image_memory2_khr(
+    device: vk::Device,
+    count: u32,
+    infos: *const vk::BindImageMemoryInfo<'_>,
+) -> vk::Result {
+    let Some(d) = device_data_for(device) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe {
+        t.next
+            .get::<vk::PFN_vkBindImageMemory2>(Fn::BindImageMemory2KHR)
+    }) else {
+        return ERR;
+    };
+    unsafe { bind_images2(&d, device, next, t, count, infos) }
+}
 
 // Views and framebuffers.
 hook!(create_image_view, CreateImageView, vk::PFN_vkCreateImageView,
@@ -801,32 +1149,180 @@ cmd_hook!(cmd_execute_commands, CmdExecuteCommands, vk::PFN_vkCmdExecuteCommands
     (n: u32, cmds: *const vk::CommandBuffer),
     |t, c| { unsafe { for s in slice(cmds, n) { t.tracker.cmd_ref(c, Ref::Secondary(s.as_raw())); } } });
 
+cmd_hook!(cmd_pipeline_barrier, CmdPipelineBarrier, vk::PFN_vkCmdPipelineBarrier,
+(
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
+    dep_flags: vk::DependencyFlags,
+    mem_count: u32,
+    mem_barriers: *const vk::MemoryBarrier<'_>,
+    buf_count: u32,
+    buf_barriers: *const vk::BufferMemoryBarrier<'_>,
+    img_count: u32,
+    img_barriers: *const vk::ImageMemoryBarrier<'_>
+),
+|t, c| {
+    unsafe {
+        for b in slice(img_barriers, img_count) {
+            t.tracker.cmd_image_layout(c, b.image.as_raw(), b.new_layout.as_raw());
+        }
+    }
+});
+
+unsafe fn record_barrier2(t: &Track, c: u64, dep: *const vk::DependencyInfo<'_>) {
+    if dep.is_null() {
+        return;
+    }
+    // SAFETY: `dep` is a valid dependency info for the call.
+    unsafe {
+        let dep = &*dep;
+        for b in slice(dep.p_image_memory_barriers, dep.image_memory_barrier_count) {
+            t.tracker
+                .cmd_image_layout(c, b.image.as_raw(), b.new_layout.as_raw());
+        }
+    }
+}
+cmd_hook!(cmd_pipeline_barrier2, CmdPipelineBarrier2, vk::PFN_vkCmdPipelineBarrier2,
+    (dep: *const vk::DependencyInfo<'_>), |t, c| { unsafe { record_barrier2(t, c, dep) } });
+cmd_hook!(cmd_pipeline_barrier2_khr, CmdPipelineBarrier2KHR, vk::PFN_vkCmdPipelineBarrier2,
+    (dep: *const vk::DependencyInfo<'_>), |t, c| { unsafe { record_barrier2(t, c, dep) } });
+
 // Submits: one serial per call.
-hook!(queue_submit, QueueSubmit, vk::PFN_vkQueueSubmit,
-    (queue: vk::Queue, n: u32, submits: *const vk::SubmitInfo<'_>, fence: vk::Fence) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe {
-        let cmds: Vec<u64> = slice(submits, n).iter()
-            .flat_map(|s| slice(s.p_command_buffers, s.command_buffer_count))
-            .map(|c| c.as_raw()).collect();
-        t.on_submit(&cmds, d.tier.as_ref());
-    } } });
-unsafe fn submit2(t: &Track, tier: Option<&Tier>, n: u32, submits: *const vk::SubmitInfo2<'_>) {
+/// Hook for `vkQueueSubmit`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn queue_submit(
+    queue: vk::Queue,
+    n: u32,
+    submits: *const vk::SubmitInfo<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    let Some(d) = device_data_for(queue) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkQueueSubmit>(Fn::QueueSubmit) }) else {
+        return ERR;
+    };
+    if let Some(sparse) = d.sparse.as_ref() {
+        let start = Instant::now();
+        let cmds: Vec<u64> = unsafe {
+            slice(submits, n)
+                .iter()
+                .flat_map(|s| slice(s.p_command_buffers, s.command_buffer_count))
+                .map(|c| c.as_raw())
+                .collect()
+        };
+        let access = t.tracker.submit(&cmds);
+        let res = guard_opt(|| unsafe {
+            sparse.wrap_queue_submit(next, queue, n, submits, fence, &access)
+        })
+        .unwrap_or_else(|| unsafe { next(queue, n, submits, fence) });
+        if res == OK {
+            guard((), || t.record_submit_trace(&access, d.tier.as_ref()));
+        }
+        t.add_time(start.elapsed());
+        return res;
+    }
+    let res = unsafe { next(queue, n, submits, fence) };
+    let start = Instant::now();
+    guard((), || {
+        if res == OK {
+            unsafe {
+                let cmds: Vec<u64> = slice(submits, n)
+                    .iter()
+                    .flat_map(|s| slice(s.p_command_buffers, s.command_buffer_count))
+                    .map(|c| c.as_raw())
+                    .collect();
+                t.on_submit(&cmds, d.tier.as_ref());
+            }
+        }
+    });
+    t.add_time(start.elapsed());
+    res
+}
+
+unsafe fn submit2_cmds(n: u32, submits: *const vk::SubmitInfo2<'_>) -> Vec<u64> {
     // SAFETY: valid submit infos.
-    let cmds: Vec<u64> = unsafe {
+    unsafe {
         slice(submits, n)
             .iter()
             .flat_map(|s| slice(s.p_command_buffer_infos, s.command_buffer_info_count))
             .map(|c| c.command_buffer.as_raw())
             .collect()
-    };
-    t.on_submit(&cmds, tier);
+    }
 }
-hook!(queue_submit2, QueueSubmit2, vk::PFN_vkQueueSubmit2,
-    (queue: vk::Queue, n: u32, submits: *const vk::SubmitInfo2<'_>, fence: vk::Fence) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe { submit2(t, d.tier.as_ref(), n, submits) } } });
-hook!(queue_submit2_khr, QueueSubmit2KHR, vk::PFN_vkQueueSubmit2,
-    (queue: vk::Queue, n: u32, submits: *const vk::SubmitInfo2<'_>, fence: vk::Fence) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe { submit2(t, d.tier.as_ref(), n, submits) } } });
+
+unsafe fn handle_submit2(
+    variant: Fn,
+    queue: vk::Queue,
+    n: u32,
+    submits: *const vk::SubmitInfo2<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    let Some(d) = device_data_for(queue) else {
+        return ERR;
+    };
+    let Some(t) = d.track.as_ref() else {
+        return ERR;
+    };
+    let Some(next) = (unsafe { t.next.get::<vk::PFN_vkQueueSubmit2>(variant) }) else {
+        return ERR;
+    };
+    if let Some(sparse) = d.sparse.as_ref() {
+        let start = Instant::now();
+        let cmds = unsafe { submit2_cmds(n, submits) };
+        let access = t.tracker.submit(&cmds);
+        let res = guard_opt(|| unsafe {
+            sparse.wrap_queue_submit2(next, queue, n, submits, fence, &access)
+        })
+        .unwrap_or_else(|| unsafe { next(queue, n, submits, fence) });
+        if res == OK {
+            guard((), || t.record_submit_trace(&access, d.tier.as_ref()));
+        }
+        t.add_time(start.elapsed());
+        return res;
+    }
+    let res = unsafe { next(queue, n, submits, fence) };
+    let start = Instant::now();
+    guard((), || {
+        if res == OK {
+            let cmds = unsafe { submit2_cmds(n, submits) };
+            t.on_submit(&cmds, d.tier.as_ref());
+        }
+    });
+    t.add_time(start.elapsed());
+    res
+}
+
+/// Hook for `vkQueueSubmit2`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn queue_submit2(
+    queue: vk::Queue,
+    n: u32,
+    submits: *const vk::SubmitInfo2<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    unsafe { handle_submit2(Fn::QueueSubmit2, queue, n, submits, fence) }
+}
+
+/// Hook for `vkQueueSubmit2KHR`.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn queue_submit2_khr(
+    queue: vk::Queue,
+    n: u32,
+    submits: *const vk::SubmitInfo2<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    unsafe { handle_submit2(Fn::QueueSubmit2KHR, queue, n, submits, fence) }
+}
 
 table! {
     CreateBuffer => "vkCreateBuffer" => create_buffer,
@@ -902,6 +1398,9 @@ table! {
     CmdBeginRendering => "vkCmdBeginRendering" => cmd_begin_rendering,
     CmdBeginRenderingKHR => "vkCmdBeginRenderingKHR" => cmd_begin_rendering_khr,
     CmdExecuteCommands => "vkCmdExecuteCommands" => cmd_execute_commands,
+    CmdPipelineBarrier => "vkCmdPipelineBarrier" => cmd_pipeline_barrier,
+    CmdPipelineBarrier2 => "vkCmdPipelineBarrier2" => cmd_pipeline_barrier2,
+    CmdPipelineBarrier2KHR => "vkCmdPipelineBarrier2KHR" => cmd_pipeline_barrier2_khr,
     QueueSubmit => "vkQueueSubmit" => queue_submit,
     QueueSubmit2 => "vkQueueSubmit2" => queue_submit2,
     QueueSubmit2KHR => "vkQueueSubmit2KHR" => queue_submit2_khr,

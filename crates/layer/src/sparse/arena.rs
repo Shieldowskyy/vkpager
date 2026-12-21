@@ -1,0 +1,495 @@
+//! Physical 64 KiB page slab arena backing sparse resources in VRAM and host RAM.
+
+use ash::vk;
+use vkpager_core::PoolId;
+
+/// Sparse page size (64 KiB, matches Vulkan standard sparse block size).
+pub const PAGE_SIZE: u64 = 65_536;
+/// Number of 64 KiB pages per backing slab (16 MiB).
+pub const PAGES_PER_SLAB: u32 = 256;
+/// Byte size of one backing slab (16 MiB).
+pub const SLAB_SIZE: u64 = PAGE_SIZE * PAGES_PER_SLAB as u64;
+
+/// Chosen memory types that support sparse binding for eligible resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparseMemoryTypes {
+    /// Pure `DEVICE_LOCAL` memory type index (VRAM pool).
+    pub vram_type: u32,
+    /// Non-`DEVICE_LOCAL` host memory type index (host spill pool).
+    /// Note: does not need `HOST_VISIBLE` (on NVIDIA proprietary driver,
+    /// `memoryTypes[0]` has `propertyFlags = 0` and supports sparse optimal images).
+    pub host_type: u32,
+    /// Whether `sparse_buffers` remains enabled after memory-type probing.
+    pub sparse_buffers: bool,
+    /// Whether `sparse_images` remains enabled after memory-type probing.
+    pub sparse_images: bool,
+    /// Optional host-visible+coherent memory type for the migration scratch buffer.
+    pub scratch_type: Option<u32>,
+}
+
+/// Probes `memoryTypeBits` for sparse buffers and (optionally) sparse 2D optimal
+/// images, and selects compatible VRAM and host memory types.
+///
+/// # Safety
+/// `device` and `fp` must be valid.
+pub unsafe fn probe_memory_types(
+    device: vk::Device,
+    fp: &ash::DeviceFnV1_0,
+    props: &vk::PhysicalDeviceMemoryProperties,
+    want_buffers: bool,
+    want_images: bool,
+) -> Option<SparseMemoryTypes> {
+    if !want_buffers && !want_images {
+        return None;
+    }
+
+    let mut buf_bits = None;
+    if want_buffers {
+        let info = vk::BufferCreateInfo::default()
+            .flags(vk::BufferCreateFlags::SPARSE_BINDING | vk::BufferCreateFlags::SPARSE_RESIDENCY)
+            .size(PAGE_SIZE)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_DST
+                    | vk::BufferUsageFlags::TRANSFER_SRC,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let mut buf = vk::Buffer::null();
+        // SAFETY: temporary probe buffer destroyed right below.
+        let res = unsafe { (fp.create_buffer)(device, &info, std::ptr::null(), &mut buf) };
+        if res == vk::Result::SUCCESS {
+            let mut req = vk::MemoryRequirements::default();
+            // SAFETY: `buf` is valid.
+            unsafe {
+                (fp.get_buffer_memory_requirements)(device, buf, &mut req);
+                (fp.destroy_buffer)(device, buf, std::ptr::null());
+            }
+            if req.alignment > PAGE_SIZE || PAGE_SIZE % req.alignment != 0 {
+                log::info!(
+                    "sparse buffer alignment {} incompatible with 64 KiB pages",
+                    req.alignment
+                );
+                return None;
+            }
+            buf_bits = Some(req.memory_type_bits);
+        } else {
+            log::info!("sparse buffer probe failed: {res:?}");
+            return None;
+        }
+    }
+
+    let mut img_bits = None;
+    if want_images {
+        let info = vk::ImageCreateInfo::default()
+            .flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: 256,
+                height: 256,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let mut img = vk::Image::null();
+        // SAFETY: temporary probe image destroyed right below.
+        let res = unsafe { (fp.create_image)(device, &info, std::ptr::null(), &mut img) };
+        if res == vk::Result::SUCCESS {
+            let mut req = vk::MemoryRequirements::default();
+            // SAFETY: `img` is valid.
+            unsafe {
+                (fp.get_image_memory_requirements)(device, img, &mut req);
+                (fp.destroy_image)(device, img, std::ptr::null());
+            }
+            if req.alignment <= PAGE_SIZE && PAGE_SIZE % req.alignment == 0 {
+                img_bits = Some(req.memory_type_bits);
+            } else {
+                log::info!(
+                    "sparse image alignment {} incompatible with 64 KiB pages; disabling sparse images",
+                    req.alignment
+                );
+            }
+        } else {
+            log::info!("sparse image probe failed: {res:?}; disabling sparse images");
+        }
+    }
+
+    let scratch_type = pick_scratch_type(props);
+    // Case A: common VRAM + host sparse memory types for both buffers and images.
+    if let (Some(bmask), Some(imask)) = (buf_bits, img_bits) {
+        let both = bmask & imask;
+        if let (Some(vram_type), Some(host_type)) =
+            (pick_vram_type(props, both), pick_host_type(props, both))
+        {
+            return Some(SparseMemoryTypes {
+                vram_type,
+                host_type,
+                sparse_buffers: true,
+                sparse_images: true,
+                scratch_type,
+            });
+        }
+    }
+
+    // Case B: driver exposes host sparse binding for 2D optimal images only
+    // (e.g. NVIDIA proprietary driver: buf_bits=0x2, img_bits=0x3). Buffers use
+    // non-sparse host-spill fallback instead.
+    if let Some(imask) = img_bits {
+        if let (Some(vram_type), Some(host_type)) =
+            (pick_vram_type(props, imask), pick_host_type(props, imask))
+        {
+            log::info!(
+                "driver exposes host sparse binding for 2D images only (buf_bits={:#x}, img_bits={imask:#x}); buffers use host-spill fallback",
+                buf_bits.unwrap_or(0)
+            );
+            return Some(SparseMemoryTypes {
+                vram_type,
+                host_type,
+                sparse_buffers: false,
+                sparse_images: true,
+                scratch_type,
+            });
+        }
+    }
+
+    // Case C: sparse buffers only.
+    if let Some(bmask) = buf_bits {
+        if let (Some(vram_type), Some(host_type)) =
+            (pick_vram_type(props, bmask), pick_host_type(props, bmask))
+        {
+            return Some(SparseMemoryTypes {
+                vram_type,
+                host_type,
+                sparse_buffers: true,
+                sparse_images: false,
+                scratch_type,
+            });
+        }
+    }
+
+    // Case D: neither class has compatible VRAM + host sparse memory types.
+    None
+}
+
+fn pick_vram_type(props: &vk::PhysicalDeviceMemoryProperties, mask: u32) -> Option<u32> {
+    (0..props.memory_type_count).find(|&i| {
+        if mask & (1 << i) == 0 {
+            return false;
+        }
+        let t = props.memory_types[i as usize];
+        let hf = props.memory_heaps[t.heap_index as usize].flags;
+        t.property_flags
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            && !t
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            && hf.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+    })
+}
+
+fn pick_host_type(props: &vk::PhysicalDeviceMemoryProperties, mask: u32) -> Option<u32> {
+    let mut fallback = None;
+    for i in 0..props.memory_type_count {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let t = props.memory_types[i as usize];
+        let hf = props.memory_heaps[t.heap_index as usize].flags;
+        if t.property_flags
+            .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            || hf.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            continue;
+        }
+        if !t
+            .property_flags
+            .contains(vk::MemoryPropertyFlags::HOST_CACHED)
+        {
+            return Some(i);
+        }
+        fallback.get_or_insert(i);
+    }
+    fallback
+}
+
+fn pick_scratch_type(props: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
+    let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    (0..props.memory_type_count).find(|&i| {
+        let t = props.memory_types[i as usize];
+        t.property_flags.contains(want)
+            && !t
+                .property_flags
+                .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+    })
+}
+
+/// Last GPU timeline serials that referenced a physical page.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageBusy {
+    /// Latest `app_timeline` serial that may read or write this page.
+    pub app_serial: u64,
+    /// Latest `mig_timeline` serial that may read or write this page.
+    pub mig_serial: u64,
+}
+
+/// One backing slab of `PAGES_PER_SLAB` 64 KiB pages.
+#[derive(Debug, Clone, Copy)]
+pub struct Slab {
+    /// Underlying `VkDeviceMemory` handle (size = `SLAB_SIZE`).
+    pub memory: vk::DeviceMemory,
+    /// Internal non-sparse buffer spanning the whole slab for `vkCmdCopyBuffer`.
+    /// Present only when `sparse_buffers` is enabled (image-only sparse memory
+    /// types may not support binding a `VkBuffer`).
+    pub copy_buffer: Option<vk::Buffer>,
+}
+
+struct PoolSlabs {
+    memory_type: u32,
+    with_copy_buffer: bool,
+    slabs: Vec<Option<Slab>>,
+    busy: Vec<PageBusy>,
+}
+
+impl PoolSlabs {
+    fn new(memory_type: u32, with_copy_buffer: bool) -> Self {
+        Self {
+            memory_type,
+            with_copy_buffer,
+            slabs: Vec::new(),
+            busy: Vec::new(),
+        }
+    }
+
+    fn busy_of(&self, page: u32) -> PageBusy {
+        self.busy.get(page as usize).copied().unwrap_or_default()
+    }
+
+    fn mark_busy(&mut self, page: u32, app_serial: u64, mig_serial: u64) {
+        let idx = page as usize;
+        if self.busy.len() <= idx {
+            self.busy.resize(idx + 1, PageBusy::default());
+        }
+        self.busy[idx].app_serial = self.busy[idx].app_serial.max(app_serial);
+        self.busy[idx].mig_serial = self.busy[idx].mig_serial.max(mig_serial);
+    }
+
+    unsafe fn ensure(
+        &mut self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        page: u32,
+    ) -> Result<(Slab, u64), vk::Result> {
+        let slab_idx = (page / PAGES_PER_SLAB) as usize;
+        let offset = u64::from(page % PAGES_PER_SLAB) * PAGE_SIZE;
+        if self.slabs.len() <= slab_idx {
+            self.slabs.resize(slab_idx + 1, None);
+        }
+        if let Some(slab) = self.slabs[slab_idx] {
+            return Ok((slab, offset));
+        }
+
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(SLAB_SIZE)
+            .memory_type_index(self.memory_type);
+        let mut memory = vk::DeviceMemory::null();
+        // SAFETY: valid device and allocate info.
+        let res = unsafe { (fp.allocate_memory)(device, &alloc, std::ptr::null(), &mut memory) };
+        if res != vk::Result::SUCCESS {
+            return Err(res);
+        }
+
+        let copy_buffer = if self.with_copy_buffer {
+            let buf_info = vk::BufferCreateInfo::default()
+                .size(SLAB_SIZE)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let mut buf = vk::Buffer::null();
+            // SAFETY: valid buffer create info.
+            let res = unsafe { (fp.create_buffer)(device, &buf_info, std::ptr::null(), &mut buf) };
+            if res != vk::Result::SUCCESS {
+                // SAFETY: freeing freshly allocated slab on error.
+                unsafe { (fp.free_memory)(device, memory, std::ptr::null()) };
+                return Err(res);
+            }
+
+            // SAFETY: binding offset 0 to a 16 MiB slab matches buffer requirements.
+            let res = unsafe { (fp.bind_buffer_memory)(device, buf, memory, 0) };
+            if res != vk::Result::SUCCESS {
+                // SAFETY: cleaning up on bind failure.
+                unsafe {
+                    (fp.destroy_buffer)(device, buf, std::ptr::null());
+                    (fp.free_memory)(device, memory, std::ptr::null());
+                }
+                return Err(res);
+            }
+            Some(buf)
+        } else {
+            None
+        };
+
+        let slab = Slab {
+            memory,
+            copy_buffer,
+        };
+        self.slabs[slab_idx] = Some(slab);
+        Ok((slab, offset))
+    }
+
+    unsafe fn destroy(&mut self, device: vk::Device, fp: &ash::DeviceFnV1_0) {
+        for slab in self.slabs.drain(..).flatten() {
+            // SAFETY: device is idle during teardown.
+            unsafe {
+                if let Some(buf) = slab.copy_buffer {
+                    (fp.destroy_buffer)(device, buf, std::ptr::null());
+                }
+                (fp.free_memory)(device, slab.memory, std::ptr::null());
+            }
+        }
+    }
+}
+
+/// Manages lazy VRAM and host-RAM slabs plus pinned VRAM allocations for
+/// opaque sparse image mip tails.
+pub struct SlabArena {
+    vram: PoolSlabs,
+    host: PoolSlabs,
+    vram_type: u32,
+}
+
+impl SlabArena {
+    /// Creates an empty slab arena using the probed sparse memory types.
+    #[must_use]
+    pub fn new(types: &SparseMemoryTypes) -> Self {
+        Self {
+            vram: PoolSlabs::new(types.vram_type, types.sparse_buffers),
+            host: PoolSlabs::new(types.host_type, types.sparse_buffers),
+            vram_type: types.vram_type,
+        }
+    }
+
+    /// Ensures the backing slab for `(pool, page)` exists and returns
+    /// `(slab, byte_offset_within_slab)`.
+    ///
+    /// # Safety
+    /// `device` and `fp` must be valid.
+    pub unsafe fn ensure_page(
+        &mut self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        pool: PoolId,
+        page: u32,
+    ) -> Result<(Slab, u64), vk::Result> {
+        let target = match pool {
+            PoolId::Vram => &mut self.vram,
+            PoolId::Host => &mut self.host,
+        };
+        // SAFETY: forwarded to PoolSlabs::ensure.
+        unsafe { target.ensure(device, fp, page) }
+    }
+
+    /// Returns the already-allocated slab and offset for `(pool, page)`.
+    #[must_use]
+    pub fn lookup(&self, pool: PoolId, page: u32) -> Option<(Slab, u64)> {
+        let target = match pool {
+            PoolId::Vram => &self.vram,
+            PoolId::Host => &self.host,
+        };
+        let slab = target
+            .slabs
+            .get((page / PAGES_PER_SLAB) as usize)
+            .copied()
+            .flatten()?;
+        Some((slab, u64::from(page % PAGES_PER_SLAB) * PAGE_SIZE))
+    }
+
+    /// Returns the recorded busy serials for `(pool, page)`.
+    #[must_use]
+    pub fn busy_of(&self, pool: PoolId, page: u32) -> PageBusy {
+        match pool {
+            PoolId::Vram => self.vram.busy_of(page),
+            PoolId::Host => self.host.busy_of(page),
+        }
+    }
+
+    /// Marks `(pool, page)` busy up to `(app_serial, mig_serial)`.
+    pub fn mark_busy(&mut self, pool: PoolId, page: u32, app_serial: u64, mig_serial: u64) {
+        match pool {
+            PoolId::Vram => self.vram.mark_busy(page, app_serial, mig_serial),
+            PoolId::Host => self.host.mark_busy(page, app_serial, mig_serial),
+        }
+    }
+
+    /// Allocates pinned VRAM for an opaque sparse image mip tail.
+    ///
+    /// # Safety
+    /// `device` and `fp` must be valid.
+    pub unsafe fn alloc_pinned_vram(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        size: u64,
+        memory_type_bits: u32,
+    ) -> Result<vk::DeviceMemory, vk::Result> {
+        let mem_type = if memory_type_bits & (1 << self.vram_type) != 0 {
+            self.vram_type
+        } else {
+            return Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+        };
+        let info = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(mem_type);
+        let mut mem = vk::DeviceMemory::null();
+        // SAFETY: valid device and allocate info.
+        let res = unsafe { (fp.allocate_memory)(device, &info, std::ptr::null(), &mut mem) };
+        if res == vk::Result::SUCCESS {
+            Ok(mem)
+        } else {
+            Err(res)
+        }
+    }
+
+    /// Frees a pinned mip-tail memory object.
+    ///
+    /// # Safety
+    /// `device`, `fp`, and `mem` must be valid and no longer in GPU use.
+    pub unsafe fn free_pinned_vram(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        mem: vk::DeviceMemory,
+    ) {
+        if mem != vk::DeviceMemory::null() {
+            // SAFETY: caller ensures GPU is done with `mem`.
+            unsafe { (fp.free_memory)(device, mem, std::ptr::null()) };
+        }
+    }
+
+    /// Counts `(vram_slabs, host_slabs)` currently allocated.
+    #[must_use]
+    pub fn slab_counts(&self) -> (usize, usize) {
+        (
+            self.vram.slabs.iter().filter(|s| s.is_some()).count(),
+            self.host.slabs.iter().filter(|s| s.is_some()).count(),
+        )
+    }
+
+    /// Destroys all slab buffers and memories.
+    ///
+    /// # Safety
+    /// The device must be idle before calling `destroy`.
+    pub unsafe fn destroy(&mut self, device: vk::Device, fp: &ash::DeviceFnV1_0) {
+        // SAFETY: device is idle during teardown.
+        unsafe {
+            self.vram.destroy(device, fp);
+            self.host.destroy(device, fp);
+        }
+    }
+}

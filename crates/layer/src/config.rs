@@ -11,7 +11,7 @@ pub enum Mode {
     Passthrough,
     /// Spill device-local allocations to pinned host memory.
     Tier,
-    /// Sparse migration (not implemented yet; behaves like `Tier`).
+    /// Sparse migration (`VKPAGER_MODE=sparse`); falls back to `Tier` when unsupported.
     Sparse,
 }
 
@@ -20,6 +20,12 @@ impl Mode {
     #[must_use]
     pub fn uses_tiering(self) -> bool {
         matches!(self, Self::Tier | Self::Sparse)
+    }
+
+    /// Whether sparse-backed page migration is requested.
+    #[must_use]
+    pub fn uses_sparse(self) -> bool {
+        matches!(self, Self::Sparse)
     }
 }
 
@@ -34,6 +40,10 @@ pub struct LayerConfig {
     pub host_fraction: f64,
     /// VRAM reserved for other processes, in MiB.
     pub vram_headroom_mb: u64,
+    /// Optional hard cap on the virtual VRAM pool, in MiB (`VKPAGER_VRAM_LIMIT_MB`).
+    pub vram_limit_mb: Option<u64>,
+    /// Minimum resource size eligible for sparse creation, in KiB (`VKPAGER_SPARSE_MIN_KB`).
+    pub sparse_min_kb: u64,
     /// File that receives the per-submit access trace (`VKPAGER_TRACE`).
     pub trace_path: Option<String>,
 }
@@ -45,6 +55,8 @@ impl Default for LayerConfig {
             vram_fraction: 0.90,
             host_fraction: 0.20,
             vram_headroom_mb: 0,
+            vram_limit_mb: None,
+            sparse_min_kb: 1024,
             trace_path: None,
         }
     }
@@ -84,6 +96,24 @@ impl LayerConfig {
                 d.vram_headroom_mb
             })
         });
+        let vram_limit_mb = get("VKPAGER_VRAM_LIMIT_MB").and_then(|raw| match raw.parse::<u64>() {
+            Ok(v) if v > 0 => Some(v),
+            _ => {
+                log::warn!("ignoring invalid VKPAGER_VRAM_LIMIT_MB={raw:?}");
+                None
+            }
+        });
+        let sparse_min_kb =
+            get("VKPAGER_SPARSE_MIN_KB").map_or(d.sparse_min_kb, |raw| match raw.parse::<u64>() {
+                Ok(v) if v >= 64 => v,
+                _ => {
+                    log::warn!(
+                        "ignoring invalid VKPAGER_SPARSE_MIN_KB={raw:?}; using {}",
+                        d.sparse_min_kb
+                    );
+                    d.sparse_min_kb
+                }
+            });
         Self {
             mode,
             vram_fraction: fraction(
@@ -97,6 +127,8 @@ impl LayerConfig {
                 d.host_fraction,
             ),
             vram_headroom_mb: headroom,
+            vram_limit_mb,
+            sparse_min_kb,
             trace_path: get("VKPAGER_TRACE").filter(|p| !p.is_empty()),
         }
     }
@@ -129,13 +161,19 @@ mod tests {
     #[test]
     fn parses_values() {
         let c = cfg(&[
-            ("VKPAGER_MODE", "tier"),
+            ("VKPAGER_MODE", "sparse"),
             ("VKPAGER_VRAM_FRACTION", "0.5"),
             ("VKPAGER_VRAM_HEADROOM_MB", "512"),
+            ("VKPAGER_VRAM_LIMIT_MB", "64"),
+            ("VKPAGER_SPARSE_MIN_KB", "256"),
         ]);
-        assert_eq!(c.mode, Mode::Tier);
+        assert_eq!(c.mode, Mode::Sparse);
+        assert!(c.mode.uses_sparse());
+        assert!(c.mode.uses_tiering());
         assert!((c.vram_fraction - 0.5).abs() < f64::EPSILON);
         assert_eq!(c.vram_headroom_mb, 512);
+        assert_eq!(c.vram_limit_mb, Some(64));
+        assert_eq!(c.sparse_min_kb, 256);
     }
 
     #[test]
@@ -144,6 +182,8 @@ mod tests {
             ("VKPAGER_MODE", "bogus"),
             ("VKPAGER_VRAM_FRACTION", "7"),
             ("VKPAGER_HOST_FRACTION", "abc"),
+            ("VKPAGER_VRAM_LIMIT_MB", "0"),
+            ("VKPAGER_SPARSE_MIN_KB", "16"),
         ]);
         assert_eq!(c, LayerConfig::default());
     }

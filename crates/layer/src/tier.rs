@@ -127,7 +127,10 @@ impl Tier {
             }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let scaled = (base as f64 * cfg.vram_fraction) as u64;
-            let limit = scaled.saturating_sub(cfg.vram_headroom_mb.saturating_mul(MIB));
+            let mut limit = scaled.saturating_sub(cfg.vram_headroom_mb.saturating_mul(MIB));
+            if let Some(cap_mb) = cfg.vram_limit_mb {
+                limit = limit.min(cap_mb.saturating_mul(MIB));
+            }
             if limit == 0 {
                 return None;
             }
@@ -155,6 +158,27 @@ impl Tier {
     #[must_use]
     pub fn fallback_type(&self) -> u32 {
         self.fallback_type
+    }
+
+    /// Whether `memory_type` is pure `DEVICE_LOCAL` (not `HOST_VISIBLE`).
+    #[must_use]
+    pub fn is_pure_device_local(&self, memory_type: u32) -> bool {
+        matches!(
+            self.kinds.get(memory_type as usize),
+            Some(Kind::PureDeviceLocal { .. })
+        )
+    }
+
+    /// Total VRAM limit across all device-local heaps, in bytes.
+    #[must_use]
+    pub fn vram_limit_bytes(&self) -> u64 {
+        self.state.lock().vram.values().map(Budget::limit).sum()
+    }
+
+    /// Host spill pool limit, in bytes.
+    #[must_use]
+    pub fn host_limit_bytes(&self) -> u64 {
+        self.state.lock().host.limit()
     }
 
     /// Reserves VRAM budget for an allocation and says how to proceed.
@@ -309,6 +333,8 @@ mod tests {
             vram_fraction: fraction,
             host_fraction: 0.5,
             vram_headroom_mb: 0,
+            vram_limit_mb: None,
+            sparse_min_kb: 1024,
             trace_path: None,
         }
     }

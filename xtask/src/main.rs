@@ -84,7 +84,29 @@ fn gpu_tests() -> Result<(), String> {
     if report.unknown_touches != 0 || report.moves == 0 {
         return Err(format!("trace touches unannounced memory: {report:?}"));
     }
-    println!("gpu-tests ok: {report:?}");
+    println!("gpu-tests ok (tier probe): {report:?}");
+
+    // M6: sparse migration test with capped virtual VRAM (64 MiB) and 96 MiB working set.
+    let sparse_out = Command::new(root.join("target/release/vkpager-testapp"))
+        .args(["gpu-bench", "--working-set-mib", "96", "--frames", "90"])
+        .env("VK_ADD_IMPLICIT_LAYER_PATH", &dir)
+        .env("VKPAGER_ENABLE", "1")
+        .env("VKPAGER_MODE", "sparse")
+        .env("VKPAGER_VRAM_LIMIT_MB", "64")
+        .env("VKPAGER_LOG", "info")
+        .output()
+        .map_err(|e| e.to_string())?;
+    let s_stdout = String::from_utf8_lossy(&sparse_out.stdout);
+    let s_stderr = String::from_utf8_lossy(&sparse_out.stderr);
+    if !sparse_out.status.success() || !s_stdout.contains("\"verified_ok\":true") {
+        return Err(format!(
+            "sparse gpu-bench failed:\nstdout: {s_stdout}\nstderr: {s_stderr}"
+        ));
+    }
+    if !s_stderr.contains("sparse mode active") || s_stderr.contains("migrated 0 bytes") {
+        return Err(format!("sparse migration did not run:\nstderr: {s_stderr}"));
+    }
+    println!("gpu-tests ok (sparse bench): {}", s_stdout.trim());
     Ok(())
 }
 

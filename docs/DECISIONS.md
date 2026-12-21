@@ -57,3 +57,17 @@ Format: date, decision, alternatives considered, reason.
 ## 2026-12-20: Trace is first-sighting based
 - Decision: an allocation appears in the trace (`A` line) just before the first submit that references it, with its class at that moment; class upgrades afterwards are not replayed.
 - Reason: class is unknown at `vkAllocateMemory`. Never-referenced memory has no accesses and is irrelevant to policy.
+
+## 2026-12-21: Per-class sparse memory-type probing (NVIDIA `buf_bits=0x2, img_bits=0x3`)
+- Decision: `probe_memory_types` enables sparse buffers and sparse 2D `OPTIMAL` images independently. On drivers where only 2D images expose a non-`DEVICE_LOCAL` sparse memory type (verified on RTX 3060 Ti, driver `620.85.02`: `img_bits=0x3` includes `memoryTypes[0]` on heap 1, while `buf_bits=0x2` is VRAM-only), the layer pages 2D images sparsely and keeps buffers non-sparse using budget-aware host-spill fallback on `memoryTypes[3]`. Slab `copy_buffer`s are created only when `sparse_buffers` is enabled.
+- Alternatives: require common VRAM+host memory types for both classes (fell back completely to M4 `tier` mode on NVIDIA).
+- Reason: textures dominate real VRAM usage, and NVIDIA's `memoryTypes[0]` (`propertyFlags = 0`) explicitly supports sparse optimal 2D images while rejecting buffers.
+
+## 2026-12-21: Virtual `VkDeviceMemory` with lazy materialization
+- Decision: in `sparse` mode, pure `DEVICE_LOCAL` allocations (with empty, priority-only, or sparse-dedicated `pNext`) return synthetic handles tagged `0xFE56_4B50_...`. Sparse resources bind pages from `SlabArena`; non-sparse resources bound to a virtual handle lazily materialize real driver backing (spilling to host fallback when over budget and compatible).
+- Reason: avoids upfront VRAM consumption for sparse resources while remaining transparent to non-sparse resources (render targets, BDA buffers, swapchain).
+
+## 2026-12-21: Scratch-buffered migration DAG with timeline semaphores
+- Decision: migration batches copy `<= 16` pages (1 MiB scratch) in order: `from -> scratch`, barrier, buffer `scratch -> to`, `vkQueueBindSparse`, image `scratch -> to` + layout restore, synchronized via `app_timeline` and `mig_timeline` with strict lock order (`engine` -> `submit_gate`). Each chunk waits for `mig_timeline` before reusing `cmd_pre` / `cmd_post`.
+- Alternatives: direct `from -> to` buffer copies without scratch; pipelining multiple chunks on one command-buffer pair.
+- Reason: scratch eliminates arbitrary intra-batch page-reuse cycles between evictions and promotions; waiting per chunk before command-buffer reset prevents resetting in-flight GPU work.

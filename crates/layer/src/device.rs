@@ -43,18 +43,55 @@ unsafe fn try_create(
         return Err(LayerError::MissingLinkInfo);
     }
     // SAFETY: valid loader structures; advance the link for the next layer.
-    let next_gdpa = unsafe {
+    let (next_gdpa, saved_link) = unsafe {
         let link = (*node).link;
         if link.is_null() {
             return Err(LayerError::MissingLinkInfo);
         }
-        (*node).link = (*link).next;
-        (*link).next_get_device_proc_addr
+        let next_link = (*link).next;
+        (*node).link = next_link;
+        ((*link).next_get_device_proc_addr, next_link)
     };
 
-    // SAFETY: forwarding the unmodified application arguments.
-    let result = unsafe {
-        (instance.instance.fp_v1_0().create_device)(physical_device, info, allocator, out)
+    // Collect application queue counts before any augmentation.
+    // SAFETY: `info` is valid for the call.
+    let app_queues = unsafe { crate::sparse::caps::collect_app_queue_counts(&*info) };
+    let sparse_caps = crate::sparse::caps::detect(
+        crate::config::get(),
+        &instance,
+        physical_device,
+        &app_queues,
+    );
+
+    let (result, used_caps) = if let Some(caps) = sparse_caps {
+        // SAFETY: `info` and loader link are valid.
+        let r = unsafe {
+            crate::sparse::caps::create_augmented_device(
+                &instance,
+                physical_device,
+                info,
+                allocator,
+                out,
+                &caps,
+            )
+        };
+        if r == vk::Result::SUCCESS {
+            (r, Some(caps))
+        } else {
+            log::warn!("augmented vkCreateDevice failed ({r:?}); retrying unmodified (fail open)");
+            // SAFETY: restore the link pointer so lower layers can walk it again.
+            unsafe { (*node).link = saved_link };
+            let r2 = unsafe {
+                (instance.instance.fp_v1_0().create_device)(physical_device, info, allocator, out)
+            };
+            (r2, None)
+        }
+    } else {
+        // SAFETY: forwarding the unmodified application arguments.
+        let r = unsafe {
+            (instance.instance.fp_v1_0().create_device)(physical_device, info, allocator, out)
+        };
+        (r, None)
     };
     if result != vk::Result::SUCCESS {
         return Ok(result);
@@ -70,6 +107,20 @@ unsafe fn try_create(
         let device_key = ffi::dispatch_key(vk::Handle::as_raw(handle) as usize);
         let tier = crate::memory::build_tier(&instance, physical_device);
         let next = crate::memory::resolve_next(next_gdpa, handle);
+        let sparse = match (&used_caps, &tier) {
+            (Some(caps), Some(t)) => crate::sparse::SparseEngine::new(
+                crate::config::get(),
+                &instance,
+                physical_device,
+                handle,
+                fp.clone(),
+                next_gdpa,
+                caps,
+                app_queues,
+                t,
+            ),
+            _ => None,
+        };
         let track = tier.as_ref().map(|_| {
             crate::track::Track::new(
                 crate::track::NextTable::resolve(next_gdpa, handle),
@@ -79,11 +130,12 @@ unsafe fn try_create(
         registry::insert_device(
             device_key,
             DeviceData {
-                fp,
-                next_get_device_proc_addr: next_gdpa,
                 track,
                 tier,
+                sparse,
                 next,
+                fp,
+                next_get_device_proc_addr: next_gdpa,
             },
         );
     }
@@ -107,6 +159,10 @@ pub unsafe extern "system" fn destroy_device(
             if let (Some(track), Some(tier)) = (&data.track, &data.tier) {
                 track.flush();
                 log::info!("{}", track.summary(tier));
+            }
+            if let Some(sparse) = &data.sparse {
+                // SAFETY: called once before forwarding destroy_device to the driver.
+                unsafe { sparse.shutdown() };
             }
             if let Some(tier) = &data.tier {
                 let (vram, host, live) = tier.usage();

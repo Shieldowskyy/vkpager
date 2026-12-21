@@ -64,6 +64,7 @@ struct MemInfo {
 #[derive(Default)]
 struct CmdRec {
     refs: Vec<Ref>,
+    image_layouts: Vec<(u64, i32)>,
 }
 
 #[derive(Default)]
@@ -91,6 +92,12 @@ pub struct SubmitAccess {
     pub serial: u64,
     /// Referenced memory, sorted by handle.
     pub memories: Vec<MemUse>,
+    /// Referenced `VkBuffer` handles, sorted and deduplicated.
+    pub buffers: Vec<u64>,
+    /// Referenced `VkImage` handles, sorted and deduplicated.
+    pub images: Vec<u64>,
+    /// Ordered `(image, new_layout)` transitions recorded in the submit.
+    pub image_layouts: Vec<(u64, i32)>,
 }
 
 /// Point-in-time view of one memory object.
@@ -430,7 +437,9 @@ impl Tracker {
     /// Clears recorded references (begin/reset of a command buffer).
     pub fn reset_cmd(&self, cmd: u64) {
         if let Some(rec) = self.cmds.read().get(&cmd) {
-            rec.lock().refs.clear();
+            let mut rec = rec.lock();
+            rec.refs.clear();
+            rec.image_layouts.clear();
         }
     }
 
@@ -458,6 +467,21 @@ impl Tracker {
         }
     }
 
+    /// Records a layout transition of `image` to `new_layout` inside `cmd`.
+    /// `VK_IMAGE_LAYOUT_UNDEFINED` (0) is ignored.
+    pub fn cmd_image_layout(&self, cmd: u64, image: u64, new_layout: i32) {
+        if image == 0 || new_layout == 0 {
+            return;
+        }
+        if let Some(rec) = self.cmds.read().get(&cmd) {
+            let mut rec = rec.lock();
+            let entry = (image, new_layout);
+            if rec.image_layouts.last() != Some(&entry) {
+                rec.image_layouts.push(entry);
+            }
+        }
+    }
+
     // ---- submits -------------------------------------------------------------
 
     /// Resolves what the command buffers of one `vkQueueSubmit` reference and
@@ -465,9 +489,20 @@ impl Tracker {
     pub fn submit(&self, cmds: &[u64]) -> SubmitAccess {
         let serial = self.serial.fetch_add(1, Ordering::Relaxed) + 1;
         let mut mems = HashSet::new();
+        let mut buffers = HashSet::new();
+        let mut images = HashSet::new();
+        let mut image_layouts = Vec::new();
         let mut visited = HashSet::new();
         for &c in cmds {
-            self.collect_cmd(c, &mut mems, &mut visited, 0);
+            self.collect_cmd(
+                c,
+                &mut mems,
+                &mut buffers,
+                &mut images,
+                &mut image_layouts,
+                &mut visited,
+                0,
+            );
         }
         let mut table = self.memories.lock();
         let mut memories: Vec<MemUse> = mems
@@ -489,39 +524,73 @@ impl Tracker {
             })
             .collect();
         memories.sort_by_key(|m| m.handle);
-        SubmitAccess { serial, memories }
+        let mut buffers: Vec<u64> = buffers.into_iter().collect();
+        buffers.sort_unstable();
+        let mut images: Vec<u64> = images.into_iter().collect();
+        images.sort_unstable();
+        SubmitAccess {
+            serial,
+            memories,
+            buffers,
+            images,
+            image_layouts,
+        }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_cmd(
         &self,
         cmd: u64,
         mems: &mut HashSet<u64>,
+        buffers: &mut HashSet<u64>,
+        images: &mut HashSet<u64>,
+        image_layouts: &mut Vec<(u64, i32)>,
         seen: &mut HashSet<Ref>,
         depth: usize,
     ) {
         if depth > MAX_SECONDARY_DEPTH {
             return;
         }
-        let refs = match self.cmds.read().get(&cmd) {
-            Some(rec) => rec.lock().refs.clone(),
+        let (refs, layouts) = match self.cmds.read().get(&cmd) {
+            Some(rec) => {
+                let rec = rec.lock();
+                (rec.refs.clone(), rec.image_layouts.clone())
+            }
             None => return,
         };
+        image_layouts.extend(layouts);
         for r in refs {
-            self.resolve(r, mems, seen, depth);
+            self.resolve(r, mems, buffers, images, image_layouts, seen, depth);
         }
     }
 
-    fn resolve(&self, r: Ref, mems: &mut HashSet<u64>, seen: &mut HashSet<Ref>, depth: usize) {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &self,
+        r: Ref,
+        mems: &mut HashSet<u64>,
+        buffers: &mut HashSet<u64>,
+        images: &mut HashSet<u64>,
+        image_layouts: &mut Vec<(u64, i32)>,
+        seen: &mut HashSet<Ref>,
+        depth: usize,
+    ) {
         if !seen.insert(r) {
             return;
         }
         match r {
-            Ref::Buffer(b) => self.add_memory(&self.buffers, b, mems),
-            Ref::Image(i) => self.add_memory(&self.images, i, mems),
+            Ref::Buffer(b) => {
+                buffers.insert(b);
+                self.add_memory(&self.buffers, b, mems);
+            }
+            Ref::Image(i) => {
+                images.insert(i);
+                self.add_memory(&self.images, i, mems);
+            }
             Ref::ImageView(v) | Ref::BufferView(v) => {
                 let target = self.views.read().get(&v).copied();
                 if let Some(t) = target {
-                    self.resolve(t, mems, seen, depth);
+                    self.resolve(t, mems, buffers, images, image_layouts, seen, depth);
                 }
             }
             Ref::Set(s) => {
@@ -530,10 +599,12 @@ impl Tracker {
                     None => return,
                 };
                 for c in contents {
-                    self.resolve(c, mems, seen, depth);
+                    self.resolve(c, mems, buffers, images, image_layouts, seen, depth);
                 }
             }
-            Ref::Secondary(c) => self.collect_cmd(c, mems, seen, depth + 1),
+            Ref::Secondary(c) => {
+                self.collect_cmd(c, mems, buffers, images, image_layouts, seen, depth + 1);
+            }
         }
     }
 
@@ -731,5 +802,27 @@ mod tests {
         t.create_image(11, 0x4, false);
         t.bind_image(11, 1);
         assert_eq!(t.snapshot()[0].class, Some(ResourceClass::Pinned));
+    }
+
+    #[test]
+    fn submit_reports_buffers_images_and_layouts_including_secondary() {
+        let t = Tracker::default();
+        t.alloc_cmds(1, &[70, 71]);
+        t.cmd_ref(70, Ref::Buffer(10));
+        t.cmd_ref(70, Ref::Buffer(10));
+        t.cmd_image_layout(70, 20, 0); // UNDEFINED ignored
+        t.cmd_image_layout(70, 20, 7); // TRANSFER_DST_OPTIMAL
+        t.cmd_ref(71, Ref::Image(20));
+        t.cmd_image_layout(71, 20, 5); // SHADER_READ_ONLY_OPTIMAL
+        t.cmd_ref(70, Ref::Secondary(71));
+        let a = t.submit(&[70]);
+        assert_eq!(a.buffers, vec![10]);
+        assert_eq!(a.images, vec![20]);
+        assert_eq!(a.image_layouts, vec![(20, 7), (20, 5)]);
+        t.reset_cmd(70);
+        let b = t.submit(&[70]);
+        assert!(b.buffers.is_empty());
+        assert!(b.images.is_empty());
+        assert!(b.image_layouts.is_empty());
     }
 }

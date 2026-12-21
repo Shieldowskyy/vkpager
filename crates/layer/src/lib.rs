@@ -26,6 +26,7 @@ mod memory;
 mod platform;
 mod proc_addr;
 mod registry;
+mod sparse;
 mod tier;
 mod track;
 mod tracker;

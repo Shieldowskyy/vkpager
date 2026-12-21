@@ -63,6 +63,23 @@ pub unsafe fn dispatch_key(handle: usize) -> usize {
     unsafe { *(handle as *const usize) }
 }
 
+/// Copies the loader dispatch table pointer from `device` into a layer-created
+/// child dispatchable handle (`VkQueue` or `VkCommandBuffer`) obtained by
+/// calling down the chain (bypassing the top-level loader trampoline).
+///
+/// # Safety
+/// `device` must be a valid `VkDevice` and `child` must be 0 or a valid
+/// dispatchable handle created from `device`.
+pub unsafe fn init_child_dispatch(device: vk::Device, child: usize) {
+    if child != 0 {
+        // SAFETY: both `device` and `child` are valid dispatchable handles whose
+        // first word is the loader's dispatch table pointer.
+        unsafe {
+            *(child as *mut usize) = *(vk::Handle::as_raw(device) as *const usize);
+        }
+    }
+}
+
 /// Walks a `pNext` chain for the loader's link-info node of type `s_type`.
 ///
 /// # Safety
