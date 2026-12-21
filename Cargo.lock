@@ -612,6 +612,9 @@ dependencies = [
 [[package]]
 name = "xtask"
 version = "0.0.0"
+dependencies = [
+ "vkpager-core",
+]
 
 [[package]]
 name = "zerocopy"

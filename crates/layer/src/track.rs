@@ -1,0 +1,911 @@
+//! Tracking hooks (Vulkan boundary): forward every call unchanged, then feed
+//! what it did to the [`Tracker`]. Nothing here alters application behavior.
+//!
+//! Known gaps (usage not observed): acceleration structures, transform
+//! feedback, conditional rendering, query-result copies, push descriptors
+//! with templates, `vkCmdDraw*IndirectCount` KHR/AMD aliases, and any
+//! extension not listed in [`table!`]. Memory touched only through those is
+//! reported as unused, so no policy may evict based on this signal alone.
+
+use std::ffi::{c_void, CStr};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use ash::vk::{self, Handle};
+use parking_lot::Mutex;
+use vkpager_core::{ResourceClass, TraceEvent};
+
+use crate::guard::guard;
+use crate::memory::{cast_fn, device_data_for};
+use crate::registry::DeviceData;
+use crate::tier::{Pool, Tier};
+use crate::tracker::{Ref, TemplateEntry, Tracker};
+
+/// Submits between two debug-level statistics lines.
+const STATS_EVERY: u64 = 256;
+/// Window (in submits) that defines the "warm" set in statistics.
+const WARM_WINDOW: u64 = 8;
+
+macro_rules! table {
+    ($($v:ident => $name:literal => $hook:path),* $(,)?) => {
+        #[derive(Clone, Copy)]
+        #[allow(clippy::enum_variant_names)]
+        enum Fn { $($v),* }
+        const NAMES: &[&str] = &[$($name),*];
+
+        fn hook_for(index: usize) -> vk::PFN_vkVoidFunction {
+            $( if index == Fn::$v as usize { return void_fn!($hook); } )*
+            None
+        }
+    };
+}
+
+/// Next-layer entry points for every hooked name, by table index.
+pub struct NextTable {
+    ptrs: Vec<vk::PFN_vkVoidFunction>,
+}
+
+impl NextTable {
+    /// Resolves every hooked function through the device link.
+    pub fn resolve(gdpa: vk::PFN_vkGetDeviceProcAddr, device: vk::Device) -> Self {
+        let ptrs = NAMES
+            .iter()
+            .map(|n| {
+                let c = std::ffi::CString::new(*n).ok()?;
+                // SAFETY: valid device and NUL-terminated name.
+                unsafe { gdpa(device, c.as_ptr()) }
+            })
+            .collect();
+        Self { ptrs }
+    }
+
+    unsafe fn get<T: Copy>(&self, f: Fn) -> Option<T> {
+        // SAFETY: forwarded from the caller: `T` matches the function's name.
+        unsafe { cast_fn(*self.ptrs.get(f as usize)?) }
+    }
+}
+
+/// Per-device tracking state.
+pub struct Track {
+    /// The resource graph.
+    pub tracker: Tracker,
+    next: NextTable,
+    trace: Mutex<Option<BufWriter<File>>>,
+    calls: AtomicU64,
+    track_ns: AtomicU64,
+}
+
+impl Track {
+    /// Creates tracking state; `trace_path` enables the access trace file.
+    pub fn new(next: NextTable, trace_path: Option<&str>) -> Self {
+        let trace = trace_path.and_then(|p| match File::create(p) {
+            Ok(f) => Some(BufWriter::new(f)),
+            Err(e) => {
+                log::warn!("cannot create trace file {p}: {e}");
+                None
+            }
+        });
+        Self {
+            tracker: Tracker::default(),
+            next,
+            trace: Mutex::new(trace),
+            calls: AtomicU64::new(0),
+            track_ns: AtomicU64::new(0),
+        }
+    }
+
+    fn add_time(&self, d: Duration) {
+        let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        self.track_ns.fetch_add(ns, Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn write(&self, event: &TraceEvent) {
+        if let Some(w) = self.trace.lock().as_mut() {
+            let _ = writeln!(w, "{}", event.to_line());
+        }
+    }
+
+    /// Records an allocation.
+    pub fn on_allocate(&self, memory: u64, size: u64, pinned: bool) {
+        self.tracker.on_allocate(memory, size, pinned);
+    }
+
+    /// Records a free (and a trace event if the allocation was ever used).
+    pub fn on_free(&self, memory: u64) {
+        if self.tracker.was_announced(memory) {
+            self.write(&TraceEvent::Free { handle: memory });
+        }
+        self.tracker.on_free(memory);
+    }
+
+    fn on_submit(&self, cmds: &[u64], tier: Option<&Tier>) {
+        let access = self.tracker.submit(cmds);
+        if self.trace.lock().is_some() {
+            for m in access.memories.iter().filter(|m| m.first_seen) {
+                self.write(&TraceEvent::Alloc {
+                    handle: m.handle,
+                    size: m.size,
+                    class: m.class,
+                });
+            }
+            self.write(&TraceEvent::Submit {
+                serial: access.serial,
+                handles: access.memories.iter().map(|m| m.handle).collect(),
+            });
+        }
+        if access.serial % STATS_EVERY == 0 {
+            if let Some(t) = tier {
+                log::debug!("{}", self.summary(t));
+            }
+        }
+    }
+
+    /// Flushes the trace file.
+    pub fn flush(&self) {
+        if let Some(w) = self.trace.lock().as_mut() {
+            let _ = w.flush();
+        }
+    }
+
+    /// One-line statistics: hot/warm set, residency per class, tracking cost.
+    pub fn summary(&self, tier: &Tier) -> String {
+        const MIB: f64 = 1_048_576.0;
+        let serial = self.tracker.submits();
+        let (mut hot, mut warm) = (0u64, 0u64);
+        let mut by_class: [(u64, u64); 5] = [(0, 0); 5];
+        for m in self.tracker.snapshot() {
+            if m.last_serial == serial && serial > 0 {
+                hot += m.size;
+            }
+            if m.last_serial > 0 && m.last_serial + WARM_WINDOW > serial {
+                warm += m.size;
+            }
+            let slot = &mut by_class[class_index(m.class)];
+            match tier.pool_of(m.handle) {
+                Some(Pool::Host) => slot.1 += m.size,
+                _ => slot.0 += m.size,
+            }
+        }
+        let calls = self.calls.load(Ordering::Relaxed);
+        let ns = self.track_ns.load(Ordering::Relaxed);
+        let per_submit_us = if serial > 0 {
+            ns as f64 / serial as f64 / 1000.0
+        } else {
+            0.0
+        };
+        let per_call_ns = if calls > 0 {
+            ns as f64 / calls as f64
+        } else {
+            0.0
+        };
+        let classes = ["staging", "texture", "geometry", "target", "pinned"]
+            .iter()
+            .zip(by_class)
+            .map(|(n, (v, h))| format!("{n} {:.1}/{:.1}", v as f64 / MIB, h as f64 / MIB))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "submit {serial}: hot {:.1} MiB, warm({WARM_WINDOW}) {:.1} MiB; residency vram/host MiB: {classes}; \
+tracking {calls} calls, {per_call_ns:.0} ns/call, {per_submit_us:.1} us/submit",
+            hot as f64 / MIB,
+            warm as f64 / MIB,
+        )
+    }
+}
+
+fn class_index(c: Option<ResourceClass>) -> usize {
+    match c {
+        Some(ResourceClass::Staging) => 0,
+        Some(ResourceClass::Texture) | None => 1,
+        Some(ResourceClass::GeometryBuffer) => 2,
+        Some(ResourceClass::RenderTarget) => 3,
+        Some(ResourceClass::Pinned) => 4,
+    }
+}
+
+/// Returns our hook for `name` if tracking is on and the next layer has it.
+pub fn device_hook(name: &[u8], data: &DeviceData) -> vk::PFN_vkVoidFunction {
+    let track = data.track.as_ref()?;
+    let index = NAMES.iter().position(|n| n.as_bytes() == name)?;
+    track.next.ptrs.get(index).copied().flatten()?;
+    hook_for(index)
+}
+
+// ---- small helpers -----------------------------------------------------------
+
+unsafe fn slice<'a, T>(p: *const T, n: u32) -> &'a [T] {
+    if p.is_null() || n == 0 {
+        &[]
+    } else {
+        // SAFETY: the application guarantees `n` valid elements at `p`.
+        unsafe { std::slice::from_raw_parts(p, n as usize) }
+    }
+}
+
+fn nonnull<H: Handle>(h: H, make: fn(u64) -> Ref) -> Option<Ref> {
+    let raw = h.as_raw();
+    (raw != 0).then(|| make(raw))
+}
+
+unsafe fn chain_has(mut p: *const c_void, wanted: &[vk::StructureType]) -> bool {
+    while !p.is_null() {
+        let base = p.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: nodes of a valid pNext chain start with sType/pNext.
+        let (s, next) = unsafe { ((*base).s_type, (*base).p_next) };
+        if wanted.contains(&s) {
+            return true;
+        }
+        p = next.cast();
+    }
+    false
+}
+
+enum Kind {
+    Image,
+    Texel,
+    Buffer,
+    None,
+}
+
+fn kind_of(t: vk::DescriptorType) -> Kind {
+    match t {
+        vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+        | vk::DescriptorType::SAMPLED_IMAGE
+        | vk::DescriptorType::STORAGE_IMAGE
+        | vk::DescriptorType::INPUT_ATTACHMENT => Kind::Image,
+        vk::DescriptorType::UNIFORM_TEXEL_BUFFER | vk::DescriptorType::STORAGE_TEXEL_BUFFER => {
+            Kind::Texel
+        }
+        vk::DescriptorType::UNIFORM_BUFFER
+        | vk::DescriptorType::STORAGE_BUFFER
+        | vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC
+        | vk::DescriptorType::STORAGE_BUFFER_DYNAMIC => Kind::Buffer,
+        _ => Kind::None,
+    }
+}
+
+/// Targets written by one `VkWriteDescriptorSet`, one per array element.
+unsafe fn write_targets(w: &vk::WriteDescriptorSet<'_>) -> Vec<Option<Ref>> {
+    let n = w.descriptor_count;
+    // SAFETY: the pointer matching the descriptor type has `n` valid elements.
+    unsafe {
+        match kind_of(w.descriptor_type) {
+            Kind::Image => slice(w.p_image_info, n)
+                .iter()
+                .map(|i| nonnull(i.image_view, Ref::ImageView))
+                .collect(),
+            Kind::Texel => slice(w.p_texel_buffer_view, n)
+                .iter()
+                .map(|v| nonnull(*v, Ref::BufferView))
+                .collect(),
+            Kind::Buffer => slice(w.p_buffer_info, n)
+                .iter()
+                .map(|b| nonnull(b.buffer, Ref::Buffer))
+                .collect(),
+            Kind::None => Vec::new(),
+        }
+    }
+}
+
+// ---- hook definitions ----------------------------------------------------------
+
+macro_rules! hook {
+    ($fname:ident, $variant:ident, $pfn:ty,
+     ($h:ident: $ht:ty $(, $a:ident: $t:ty)* $(,)?) -> $ret:ty, $dflt:expr,
+     |$d:ident, $tr:ident, $res:ident| $body:block) => {
+        /// Tracking hook; forwards unchanged, then records.
+        ///
+        /// # Safety
+        /// Called by the loader with valid Vulkan arguments.
+        #[allow(unused_variables)]
+        pub unsafe extern "system" fn $fname($h: $ht $(, $a: $t)*) -> $ret {
+            let Some($d) = device_data_for($h) else { return $dflt };
+            let Some($tr) = $d.track.as_ref() else { return $dflt };
+            // SAFETY: the pointer was resolved by name for exactly this hook.
+            let Some(next) = (unsafe { $tr.next.get::<$pfn>(Fn::$variant) }) else {
+                return $dflt;
+            };
+            // SAFETY: forwarding the application's arguments unchanged.
+            let $res = unsafe { next($h $(, $a)*) };
+            let start = Instant::now();
+            guard((), || $body);
+            $tr.add_time(start.elapsed());
+            $res
+        }
+    };
+    ($fname:ident, $variant:ident, $pfn:ty,
+     ($h:ident: $ht:ty $(, $a:ident: $t:ty)* $(,)?),
+     |$d:ident, $tr:ident| $body:block) => {
+        /// Tracking hook; forwards unchanged, then records.
+        ///
+        /// # Safety
+        /// Called by the loader with valid Vulkan arguments.
+        #[allow(unused_variables)]
+        pub unsafe extern "system" fn $fname($h: $ht $(, $a: $t)*) {
+            let Some($d) = device_data_for($h) else { return };
+            let Some($tr) = $d.track.as_ref() else { return };
+            // SAFETY: the pointer was resolved by name for exactly this hook.
+            let Some(next) = (unsafe { $tr.next.get::<$pfn>(Fn::$variant) }) else {
+                return;
+            };
+            // SAFETY: forwarding the application's arguments unchanged.
+            unsafe { next($h $(, $a)*) };
+            let start = Instant::now();
+            guard((), || $body);
+            $tr.add_time(start.elapsed());
+        }
+    };
+}
+
+const ERR: vk::Result = vk::Result::ERROR_UNKNOWN;
+const OK: vk::Result = vk::Result::SUCCESS;
+
+type Alloc<'a> = *const vk::AllocationCallbacks<'a>;
+
+// Buffers.
+hook!(create_buffer, CreateBuffer, vk::PFN_vkCreateBuffer,
+    (device: vk::Device, info: *const vk::BufferCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::Buffer) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let pinned = chain_has((*info).p_next, &[vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO]);
+        t.tracker.create_buffer((*out).as_raw(), (*info).usage.as_raw(), pinned);
+    } } });
+hook!(destroy_buffer, DestroyBuffer, vk::PFN_vkDestroyBuffer,
+    (device: vk::Device, buffer: vk::Buffer, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_buffer(buffer.as_raw()); });
+hook!(bind_buffer_memory, BindBufferMemory, vk::PFN_vkBindBufferMemory,
+    (device: vk::Device, buffer: vk::Buffer, memory: vk::DeviceMemory, offset: vk::DeviceSize) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { t.tracker.bind_buffer(buffer.as_raw(), memory.as_raw()); } });
+hook!(get_buffer_device_address, GetBufferDeviceAddress, vk::PFN_vkGetBufferDeviceAddress,
+    (device: vk::Device, info: *const vk::BufferDeviceAddressInfo<'_>) -> vk::DeviceAddress, 0,
+    |d, t, res| { unsafe { t.tracker.pin_buffer((*info).buffer.as_raw()); } });
+
+unsafe fn bind_buffers2(t: &Track, count: u32, infos: *const vk::BindBufferMemoryInfo<'_>) {
+    // SAFETY: the application passes `count` valid infos.
+    for i in unsafe { slice(infos, count) } {
+        t.tracker.bind_buffer(i.buffer.as_raw(), i.memory.as_raw());
+    }
+}
+hook!(bind_buffer_memory2, BindBufferMemory2, vk::PFN_vkBindBufferMemory2,
+    (device: vk::Device, count: u32, infos: *const vk::BindBufferMemoryInfo<'_>) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { bind_buffers2(t, count, infos) } } });
+hook!(bind_buffer_memory2_khr, BindBufferMemory2KHR, vk::PFN_vkBindBufferMemory2,
+    (device: vk::Device, count: u32, infos: *const vk::BindBufferMemoryInfo<'_>) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { bind_buffers2(t, count, infos) } } });
+hook!(get_buffer_device_address_khr, GetBufferDeviceAddressKHR, vk::PFN_vkGetBufferDeviceAddress,
+    (device: vk::Device, info: *const vk::BufferDeviceAddressInfo<'_>) -> vk::DeviceAddress, 0,
+    |d, t, res| { unsafe { t.tracker.pin_buffer((*info).buffer.as_raw()); } });
+
+// Images.
+hook!(create_image, CreateImage, vk::PFN_vkCreateImage,
+    (device: vk::Device, info: *const vk::ImageCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::Image) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let pinned = chain_has((*info).p_next, &[vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO])
+            || (*info).tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
+        t.tracker.create_image((*out).as_raw(), (*info).usage.as_raw(), pinned);
+    } } });
+hook!(destroy_image, DestroyImage, vk::PFN_vkDestroyImage,
+    (device: vk::Device, image: vk::Image, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_image(image.as_raw()); });
+hook!(bind_image_memory, BindImageMemory, vk::PFN_vkBindImageMemory,
+    (device: vk::Device, image: vk::Image, memory: vk::DeviceMemory, offset: vk::DeviceSize) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { t.tracker.bind_image(image.as_raw(), memory.as_raw()); } });
+
+unsafe fn bind_images2(t: &Track, count: u32, infos: *const vk::BindImageMemoryInfo<'_>) {
+    // SAFETY: the application passes `count` valid infos.
+    for i in unsafe { slice(infos, count) } {
+        if i.memory.as_raw() != 0 {
+            t.tracker.bind_image(i.image.as_raw(), i.memory.as_raw());
+        }
+    }
+}
+hook!(bind_image_memory2, BindImageMemory2, vk::PFN_vkBindImageMemory2,
+    (device: vk::Device, count: u32, infos: *const vk::BindImageMemoryInfo<'_>) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { bind_images2(t, count, infos) } } });
+hook!(bind_image_memory2_khr, BindImageMemory2KHR, vk::PFN_vkBindImageMemory2,
+    (device: vk::Device, count: u32, infos: *const vk::BindImageMemoryInfo<'_>) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { bind_images2(t, count, infos) } } });
+
+// Views and framebuffers.
+hook!(create_image_view, CreateImageView, vk::PFN_vkCreateImageView,
+    (device: vk::Device, info: *const vk::ImageViewCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::ImageView) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { t.tracker.create_view((*out).as_raw(), Ref::Image((*info).image.as_raw())); } } });
+hook!(destroy_image_view, DestroyImageView, vk::PFN_vkDestroyImageView,
+    (device: vk::Device, view: vk::ImageView, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_view(view.as_raw()); });
+hook!(create_buffer_view, CreateBufferView, vk::PFN_vkCreateBufferView,
+    (device: vk::Device, info: *const vk::BufferViewCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::BufferView) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { t.tracker.create_view((*out).as_raw(), Ref::Buffer((*info).buffer.as_raw())); } } });
+hook!(destroy_buffer_view, DestroyBufferView, vk::PFN_vkDestroyBufferView,
+    (device: vk::Device, view: vk::BufferView, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_view(view.as_raw()); });
+hook!(create_framebuffer, CreateFramebuffer, vk::PFN_vkCreateFramebuffer,
+    (device: vk::Device, info: *const vk::FramebufferCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::Framebuffer) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        // Imageless framebuffers supply views at render pass begin instead.
+        if !(*info).flags.contains(vk::FramebufferCreateFlags::IMAGELESS) {
+            let views = slice((*info).p_attachments, (*info).attachment_count)
+                .iter().map(|v| v.as_raw()).collect();
+            t.tracker.create_framebuffer((*out).as_raw(), views);
+        }
+    } } });
+hook!(destroy_framebuffer, DestroyFramebuffer, vk::PFN_vkDestroyFramebuffer,
+    (device: vk::Device, fb: vk::Framebuffer, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_framebuffer(fb.as_raw()); });
+
+// Descriptor sets.
+hook!(allocate_descriptor_sets, AllocateDescriptorSets, vk::PFN_vkAllocateDescriptorSets,
+    (device: vk::Device, info: *const vk::DescriptorSetAllocateInfo<'_>, out: *mut vk::DescriptorSet) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let sets: Vec<u64> = slice(out, (*info).descriptor_set_count).iter().map(|s| s.as_raw()).collect();
+        t.tracker.alloc_sets((*info).descriptor_pool.as_raw(), &sets);
+    } } });
+hook!(free_descriptor_sets, FreeDescriptorSets, vk::PFN_vkFreeDescriptorSets,
+    (device: vk::Device, pool: vk::DescriptorPool, count: u32, sets: *const vk::DescriptorSet) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let raw: Vec<u64> = slice(sets, count).iter().map(|s| s.as_raw()).collect();
+        t.tracker.free_sets(pool.as_raw(), &raw);
+    } } });
+hook!(reset_descriptor_pool, ResetDescriptorPool, vk::PFN_vkResetDescriptorPool,
+    (device: vk::Device, pool: vk::DescriptorPool, flags: vk::DescriptorPoolResetFlags) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { t.tracker.reset_pool_sets(pool.as_raw()); } });
+hook!(destroy_descriptor_pool, DestroyDescriptorPool, vk::PFN_vkDestroyDescriptorPool,
+    (device: vk::Device, pool: vk::DescriptorPool, alloc: Alloc<'_>), |d, t| { t.tracker.reset_pool_sets(pool.as_raw()); });
+hook!(update_descriptor_sets, UpdateDescriptorSets, vk::PFN_vkUpdateDescriptorSets,
+    (device: vk::Device, wc: u32, writes: *const vk::WriteDescriptorSet<'_>, cc: u32, copies: *const vk::CopyDescriptorSet<'_>),
+    |d, t| { unsafe {
+        for w in slice(writes, wc) {
+            for (i, target) in write_targets(w).into_iter().enumerate() {
+                t.tracker.write_descriptor(w.dst_set.as_raw(), w.dst_binding, w.dst_array_element + i as u32, target);
+            }
+        }
+        for c in slice(copies, cc) {
+            t.tracker.copy_descriptors(
+                (c.src_set.as_raw(), c.src_binding, c.src_array_element),
+                (c.dst_set.as_raw(), c.dst_binding, c.dst_array_element),
+                c.descriptor_count,
+            );
+        }
+    } });
+
+unsafe fn register_template(
+    t: &Track,
+    info: *const vk::DescriptorUpdateTemplateCreateInfo<'_>,
+    out: *mut vk::DescriptorUpdateTemplate,
+) {
+    // SAFETY: valid create info and output handle after a successful call.
+    unsafe {
+        if (*info).template_type != vk::DescriptorUpdateTemplateType::DESCRIPTOR_SET {
+            return;
+        }
+        let entries = slice(
+            (*info).p_descriptor_update_entries,
+            (*info).descriptor_update_entry_count,
+        )
+        .iter()
+        .map(|e| TemplateEntry {
+            binding: e.dst_binding,
+            element: e.dst_array_element,
+            count: e.descriptor_count,
+            descriptor_type: e.descriptor_type.as_raw(),
+            offset: e.offset,
+            stride: e.stride,
+        })
+        .collect();
+        t.tracker.create_template((*out).as_raw(), entries);
+    }
+}
+hook!(create_descriptor_update_template, CreateDescriptorUpdateTemplate, vk::PFN_vkCreateDescriptorUpdateTemplate,
+    (device: vk::Device, info: *const vk::DescriptorUpdateTemplateCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::DescriptorUpdateTemplate) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { register_template(t, info, out) } } });
+hook!(create_descriptor_update_template_khr, CreateDescriptorUpdateTemplateKHR, vk::PFN_vkCreateDescriptorUpdateTemplate,
+    (device: vk::Device, info: *const vk::DescriptorUpdateTemplateCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::DescriptorUpdateTemplate) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { register_template(t, info, out) } } });
+hook!(destroy_descriptor_update_template, DestroyDescriptorUpdateTemplate, vk::PFN_vkDestroyDescriptorUpdateTemplate,
+    (device: vk::Device, template: vk::DescriptorUpdateTemplate, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_template(template.as_raw()); });
+hook!(destroy_descriptor_update_template_khr, DestroyDescriptorUpdateTemplateKHR, vk::PFN_vkDestroyDescriptorUpdateTemplate,
+    (device: vk::Device, template: vk::DescriptorUpdateTemplate, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_template(template.as_raw()); });
+
+unsafe fn apply_template(t: &Track, set: u64, template: u64, data: *const c_void) {
+    if data.is_null() {
+        return;
+    }
+    for e in t.tracker.template_entries(template) {
+        for j in 0..e.count as usize {
+            // SAFETY: the template describes where each descriptor lives in `data`.
+            let target = unsafe {
+                let p = data.cast::<u8>().add(e.offset + j * e.stride);
+                match kind_of(vk::DescriptorType::from_raw(e.descriptor_type)) {
+                    Kind::Image => nonnull(
+                        p.cast::<vk::DescriptorImageInfo>()
+                            .read_unaligned()
+                            .image_view,
+                        Ref::ImageView,
+                    ),
+                    Kind::Texel => {
+                        nonnull(p.cast::<vk::BufferView>().read_unaligned(), Ref::BufferView)
+                    }
+                    Kind::Buffer => nonnull(
+                        p.cast::<vk::DescriptorBufferInfo>().read_unaligned().buffer,
+                        Ref::Buffer,
+                    ),
+                    Kind::None => continue,
+                }
+            };
+            t.tracker
+                .write_descriptor(set, e.binding, e.element + j as u32, target);
+        }
+    }
+}
+hook!(update_descriptor_set_with_template, UpdateDescriptorSetWithTemplate, vk::PFN_vkUpdateDescriptorSetWithTemplate,
+    (device: vk::Device, set: vk::DescriptorSet, template: vk::DescriptorUpdateTemplate, data: *const c_void),
+    |d, t| { unsafe { apply_template(t, set.as_raw(), template.as_raw(), data) } });
+hook!(update_descriptor_set_with_template_khr, UpdateDescriptorSetWithTemplateKHR, vk::PFN_vkUpdateDescriptorSetWithTemplate,
+    (device: vk::Device, set: vk::DescriptorSet, template: vk::DescriptorUpdateTemplate, data: *const c_void),
+    |d, t| { unsafe { apply_template(t, set.as_raw(), template.as_raw(), data) } });
+
+// Command buffers and pools.
+hook!(allocate_command_buffers, AllocateCommandBuffers, vk::PFN_vkAllocateCommandBuffers,
+    (device: vk::Device, info: *const vk::CommandBufferAllocateInfo<'_>, out: *mut vk::CommandBuffer) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let cmds: Vec<u64> = slice(out, (*info).command_buffer_count).iter().map(|c| c.as_raw()).collect();
+        t.tracker.alloc_cmds((*info).command_pool.as_raw(), &cmds);
+    } } });
+hook!(free_command_buffers, FreeCommandBuffers, vk::PFN_vkFreeCommandBuffers,
+    (device: vk::Device, pool: vk::CommandPool, count: u32, cmds: *const vk::CommandBuffer),
+    |d, t| { unsafe {
+        let raw: Vec<u64> = slice(cmds, count).iter().map(|c| c.as_raw()).collect();
+        t.tracker.free_cmds(pool.as_raw(), &raw);
+    } });
+hook!(reset_command_buffer, ResetCommandBuffer, vk::PFN_vkResetCommandBuffer,
+    (cmd: vk::CommandBuffer, flags: vk::CommandBufferResetFlags) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { t.tracker.reset_cmd(cmd.as_raw()); } });
+hook!(begin_command_buffer, BeginCommandBuffer, vk::PFN_vkBeginCommandBuffer,
+    (cmd: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { t.tracker.reset_cmd(cmd.as_raw()); } });
+hook!(reset_command_pool, ResetCommandPool, vk::PFN_vkResetCommandPool,
+    (device: vk::Device, pool: vk::CommandPool, flags: vk::CommandPoolResetFlags) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { t.tracker.reset_pool(pool.as_raw()); } });
+hook!(destroy_command_pool, DestroyCommandPool, vk::PFN_vkDestroyCommandPool,
+    (device: vk::Device, pool: vk::CommandPool, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_pool_cmds(pool.as_raw()); });
+
+// Recorded commands. `cmd_refs!` records the listed references on `cmd`.
+macro_rules! cmd_hook {
+    ($fname:ident, $variant:ident, $pfn:ty, ($($a:ident: $t:ty),*), |$tr:ident, $cmd:ident| $body:block) => {
+        hook!($fname, $variant, $pfn, (cmd: vk::CommandBuffer $(, $a: $t)*), |d, $tr| {
+            let $cmd = cmd.as_raw();
+            $body
+        });
+    };
+}
+macro_rules! buf {
+    ($t:ident, $c:ident, $b:expr) => {
+        $t.tracker.cmd_ref($c, Ref::Buffer($b.as_raw()))
+    };
+}
+macro_rules! img {
+    ($t:ident, $c:ident, $i:expr) => {
+        $t.tracker.cmd_ref($c, Ref::Image($i.as_raw()))
+    };
+}
+macro_rules! view {
+    ($t:ident, $c:ident, $v:expr) => {
+        if $v.as_raw() != 0 {
+            $t.tracker.cmd_ref($c, Ref::ImageView($v.as_raw()))
+        }
+    };
+}
+
+unsafe fn bind_sets(t: &Track, c: u64, sets: *const vk::DescriptorSet, n: u32) {
+    // SAFETY: `n` valid sets.
+    for s in unsafe { slice(sets, n) } {
+        t.tracker.cmd_ref(c, Ref::Set(s.as_raw()));
+    }
+}
+cmd_hook!(cmd_bind_descriptor_sets, CmdBindDescriptorSets, vk::PFN_vkCmdBindDescriptorSets,
+    (bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, n: u32, sets: *const vk::DescriptorSet, dn: u32, dyn_offsets: *const u32),
+    |t, c| { unsafe { bind_sets(t, c, sets, n) } });
+cmd_hook!(cmd_push_descriptor_set_khr, CmdPushDescriptorSetKHR, vk::PFN_vkCmdPushDescriptorSetKHR,
+    (bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, set: u32, wc: u32, writes: *const vk::WriteDescriptorSet<'_>),
+    |t, c| { unsafe { for w in slice(writes, wc) { for r in write_targets(w).into_iter().flatten() { t.tracker.cmd_ref(c, r); } } } });
+
+unsafe fn bind_vertex(t: &Track, c: u64, buffers: *const vk::Buffer, n: u32) {
+    // SAFETY: `n` valid buffers.
+    for b in unsafe { slice(buffers, n) } {
+        if b.as_raw() != 0 {
+            buf!(t, c, b);
+        }
+    }
+}
+cmd_hook!(cmd_bind_vertex_buffers, CmdBindVertexBuffers, vk::PFN_vkCmdBindVertexBuffers,
+    (first: u32, n: u32, buffers: *const vk::Buffer, offsets: *const vk::DeviceSize),
+    |t, c| { unsafe { bind_vertex(t, c, buffers, n) } });
+cmd_hook!(cmd_bind_vertex_buffers2, CmdBindVertexBuffers2, vk::PFN_vkCmdBindVertexBuffers2,
+    (first: u32, n: u32, buffers: *const vk::Buffer, offsets: *const vk::DeviceSize, sizes: *const vk::DeviceSize, strides: *const vk::DeviceSize),
+    |t, c| { unsafe { bind_vertex(t, c, buffers, n) } });
+cmd_hook!(cmd_bind_index_buffer, CmdBindIndexBuffer, vk::PFN_vkCmdBindIndexBuffer,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, ty: vk::IndexType), |t, c| { buf!(t, c, buffer); });
+
+// Transfers.
+cmd_hook!(cmd_copy_buffer, CmdCopyBuffer, vk::PFN_vkCmdCopyBuffer,
+    (src: vk::Buffer, dst: vk::Buffer, n: u32, regions: *const vk::BufferCopy),
+    |t, c| { buf!(t, c, src); buf!(t, c, dst); });
+cmd_hook!(cmd_copy_image, CmdCopyImage, vk::PFN_vkCmdCopyImage,
+    (src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, n: u32, regions: *const vk::ImageCopy),
+    |t, c| { img!(t, c, src); img!(t, c, dst); });
+cmd_hook!(cmd_copy_buffer_to_image, CmdCopyBufferToImage, vk::PFN_vkCmdCopyBufferToImage,
+    (src: vk::Buffer, dst: vk::Image, dl: vk::ImageLayout, n: u32, regions: *const vk::BufferImageCopy),
+    |t, c| { buf!(t, c, src); img!(t, c, dst); });
+cmd_hook!(cmd_copy_image_to_buffer, CmdCopyImageToBuffer, vk::PFN_vkCmdCopyImageToBuffer,
+    (src: vk::Image, sl: vk::ImageLayout, dst: vk::Buffer, n: u32, regions: *const vk::BufferImageCopy),
+    |t, c| { img!(t, c, src); buf!(t, c, dst); });
+cmd_hook!(cmd_blit_image, CmdBlitImage, vk::PFN_vkCmdBlitImage,
+    (src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, n: u32, regions: *const vk::ImageBlit, filter: vk::Filter),
+    |t, c| { img!(t, c, src); img!(t, c, dst); });
+cmd_hook!(cmd_resolve_image, CmdResolveImage, vk::PFN_vkCmdResolveImage,
+    (src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, n: u32, regions: *const vk::ImageResolve),
+    |t, c| { img!(t, c, src); img!(t, c, dst); });
+cmd_hook!(cmd_clear_color_image, CmdClearColorImage, vk::PFN_vkCmdClearColorImage,
+    (image: vk::Image, layout: vk::ImageLayout, color: *const vk::ClearColorValue, n: u32, ranges: *const vk::ImageSubresourceRange),
+    |t, c| { img!(t, c, image); });
+cmd_hook!(cmd_clear_depth_stencil_image, CmdClearDepthStencilImage, vk::PFN_vkCmdClearDepthStencilImage,
+    (image: vk::Image, layout: vk::ImageLayout, ds: *const vk::ClearDepthStencilValue, n: u32, ranges: *const vk::ImageSubresourceRange),
+    |t, c| { img!(t, c, image); });
+cmd_hook!(cmd_fill_buffer, CmdFillBuffer, vk::PFN_vkCmdFillBuffer,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, size: vk::DeviceSize, data: u32), |t, c| { buf!(t, c, buffer); });
+cmd_hook!(cmd_update_buffer, CmdUpdateBuffer, vk::PFN_vkCmdUpdateBuffer,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, size: vk::DeviceSize, data: *const c_void), |t, c| { buf!(t, c, buffer); });
+
+// Transfers, Vulkan 1.3 and KHR aliases (same signatures).
+macro_rules! copy2_hooks {
+    ($core:ident, $khr:ident, $vcore:ident, $vkhr:ident, $pfn:ty, $info:ty, |$t:ident, $c:ident, $i:ident| $body:block) => {
+        cmd_hook!($core, $vcore, $pfn, (info: *const $info), |$t, $c| { let $i = unsafe { &*info }; $body });
+        cmd_hook!($khr, $vkhr, $pfn, (info: *const $info), |$t, $c| { let $i = unsafe { &*info }; $body });
+    };
+}
+copy2_hooks!(
+    cmd_copy_buffer2,
+    cmd_copy_buffer2_khr,
+    CmdCopyBuffer2,
+    CmdCopyBuffer2KHR,
+    vk::PFN_vkCmdCopyBuffer2,
+    vk::CopyBufferInfo2<'_>,
+    |t, c, i| {
+        buf!(t, c, i.src_buffer);
+        buf!(t, c, i.dst_buffer);
+    }
+);
+copy2_hooks!(
+    cmd_copy_image2,
+    cmd_copy_image2_khr,
+    CmdCopyImage2,
+    CmdCopyImage2KHR,
+    vk::PFN_vkCmdCopyImage2,
+    vk::CopyImageInfo2<'_>,
+    |t, c, i| {
+        img!(t, c, i.src_image);
+        img!(t, c, i.dst_image);
+    }
+);
+copy2_hooks!(
+    cmd_copy_buffer_to_image2,
+    cmd_copy_buffer_to_image2_khr,
+    CmdCopyBufferToImage2,
+    CmdCopyBufferToImage2KHR,
+    vk::PFN_vkCmdCopyBufferToImage2,
+    vk::CopyBufferToImageInfo2<'_>,
+    |t, c, i| {
+        buf!(t, c, i.src_buffer);
+        img!(t, c, i.dst_image);
+    }
+);
+copy2_hooks!(
+    cmd_copy_image_to_buffer2,
+    cmd_copy_image_to_buffer2_khr,
+    CmdCopyImageToBuffer2,
+    CmdCopyImageToBuffer2KHR,
+    vk::PFN_vkCmdCopyImageToBuffer2,
+    vk::CopyImageToBufferInfo2<'_>,
+    |t, c, i| {
+        img!(t, c, i.src_image);
+        buf!(t, c, i.dst_buffer);
+    }
+);
+copy2_hooks!(
+    cmd_blit_image2,
+    cmd_blit_image2_khr,
+    CmdBlitImage2,
+    CmdBlitImage2KHR,
+    vk::PFN_vkCmdBlitImage2,
+    vk::BlitImageInfo2<'_>,
+    |t, c, i| {
+        img!(t, c, i.src_image);
+        img!(t, c, i.dst_image);
+    }
+);
+copy2_hooks!(
+    cmd_resolve_image2,
+    cmd_resolve_image2_khr,
+    CmdResolveImage2,
+    CmdResolveImage2KHR,
+    vk::PFN_vkCmdResolveImage2,
+    vk::ResolveImageInfo2<'_>,
+    |t, c, i| {
+        img!(t, c, i.src_image);
+        img!(t, c, i.dst_image);
+    }
+);
+
+// Indirect.
+cmd_hook!(cmd_draw_indirect, CmdDrawIndirect, vk::PFN_vkCmdDrawIndirect,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, count: u32, stride: u32), |t, c| { buf!(t, c, buffer); });
+cmd_hook!(cmd_draw_indexed_indirect, CmdDrawIndexedIndirect, vk::PFN_vkCmdDrawIndexedIndirect,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, count: u32, stride: u32), |t, c| { buf!(t, c, buffer); });
+cmd_hook!(cmd_dispatch_indirect, CmdDispatchIndirect, vk::PFN_vkCmdDispatchIndirect,
+    (buffer: vk::Buffer, offset: vk::DeviceSize), |t, c| { buf!(t, c, buffer); });
+cmd_hook!(cmd_draw_indirect_count, CmdDrawIndirectCount, vk::PFN_vkCmdDrawIndirectCount,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, cbuf: vk::Buffer, coff: vk::DeviceSize, max: u32, stride: u32),
+    |t, c| { buf!(t, c, buffer); buf!(t, c, cbuf); });
+cmd_hook!(cmd_draw_indexed_indirect_count, CmdDrawIndexedIndirectCount, vk::PFN_vkCmdDrawIndexedIndirectCount,
+    (buffer: vk::Buffer, offset: vk::DeviceSize, cbuf: vk::Buffer, coff: vk::DeviceSize, max: u32, stride: u32),
+    |t, c| { buf!(t, c, buffer); buf!(t, c, cbuf); });
+
+// Render passes and dynamic rendering.
+unsafe fn begin_pass(t: &Track, c: u64, info: *const vk::RenderPassBeginInfo<'_>) {
+    // SAFETY: valid begin info.
+    unsafe {
+        for v in t.tracker.framebuffer_views((*info).framebuffer.as_raw()) {
+            t.tracker.cmd_ref(c, Ref::ImageView(v));
+        }
+        let mut p = (*info).p_next;
+        while !p.is_null() {
+            let base = p.cast::<vk::BaseInStructure<'_>>();
+            if (*base).s_type == vk::StructureType::RENDER_PASS_ATTACHMENT_BEGIN_INFO {
+                let a = &*p.cast::<vk::RenderPassAttachmentBeginInfo<'_>>();
+                for v in slice(a.p_attachments, a.attachment_count) {
+                    view!(t, c, v);
+                }
+            }
+            p = (*base).p_next.cast();
+        }
+    }
+}
+cmd_hook!(cmd_begin_render_pass, CmdBeginRenderPass, vk::PFN_vkCmdBeginRenderPass,
+    (info: *const vk::RenderPassBeginInfo<'_>, contents: vk::SubpassContents), |t, c| { unsafe { begin_pass(t, c, info) } });
+cmd_hook!(cmd_begin_render_pass2, CmdBeginRenderPass2, vk::PFN_vkCmdBeginRenderPass2,
+    (info: *const vk::RenderPassBeginInfo<'_>, sub: *const vk::SubpassBeginInfo<'_>), |t, c| { unsafe { begin_pass(t, c, info) } });
+cmd_hook!(cmd_begin_render_pass2_khr, CmdBeginRenderPass2KHR, vk::PFN_vkCmdBeginRenderPass2,
+    (info: *const vk::RenderPassBeginInfo<'_>, sub: *const vk::SubpassBeginInfo<'_>), |t, c| { unsafe { begin_pass(t, c, info) } });
+
+unsafe fn begin_rendering(t: &Track, c: u64, info: *const vk::RenderingInfo<'_>) {
+    // SAFETY: valid rendering info and attachment pointers.
+    unsafe {
+        let i = &*info;
+        let mut add = |a: &vk::RenderingAttachmentInfo<'_>| {
+            view!(t, c, a.image_view);
+            view!(t, c, a.resolve_image_view);
+        };
+        slice(i.p_color_attachments, i.color_attachment_count)
+            .iter()
+            .for_each(&mut add);
+        if let Some(a) = i.p_depth_attachment.as_ref() {
+            add(a);
+        }
+        if let Some(a) = i.p_stencil_attachment.as_ref() {
+            add(a);
+        }
+    }
+}
+cmd_hook!(cmd_begin_rendering, CmdBeginRendering, vk::PFN_vkCmdBeginRendering,
+    (info: *const vk::RenderingInfo<'_>), |t, c| { unsafe { begin_rendering(t, c, info) } });
+cmd_hook!(cmd_begin_rendering_khr, CmdBeginRenderingKHR, vk::PFN_vkCmdBeginRendering,
+    (info: *const vk::RenderingInfo<'_>), |t, c| { unsafe { begin_rendering(t, c, info) } });
+cmd_hook!(cmd_execute_commands, CmdExecuteCommands, vk::PFN_vkCmdExecuteCommands,
+    (n: u32, cmds: *const vk::CommandBuffer),
+    |t, c| { unsafe { for s in slice(cmds, n) { t.tracker.cmd_ref(c, Ref::Secondary(s.as_raw())); } } });
+
+// Submits: one serial per call.
+hook!(queue_submit, QueueSubmit, vk::PFN_vkQueueSubmit,
+    (queue: vk::Queue, n: u32, submits: *const vk::SubmitInfo<'_>, fence: vk::Fence) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let cmds: Vec<u64> = slice(submits, n).iter()
+            .flat_map(|s| slice(s.p_command_buffers, s.command_buffer_count))
+            .map(|c| c.as_raw()).collect();
+        t.on_submit(&cmds, d.tier.as_ref());
+    } } });
+unsafe fn submit2(t: &Track, tier: Option<&Tier>, n: u32, submits: *const vk::SubmitInfo2<'_>) {
+    // SAFETY: valid submit infos.
+    let cmds: Vec<u64> = unsafe {
+        slice(submits, n)
+            .iter()
+            .flat_map(|s| slice(s.p_command_buffer_infos, s.command_buffer_info_count))
+            .map(|c| c.command_buffer.as_raw())
+            .collect()
+    };
+    t.on_submit(&cmds, tier);
+}
+hook!(queue_submit2, QueueSubmit2, vk::PFN_vkQueueSubmit2,
+    (queue: vk::Queue, n: u32, submits: *const vk::SubmitInfo2<'_>, fence: vk::Fence) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { submit2(t, d.tier.as_ref(), n, submits) } } });
+hook!(queue_submit2_khr, QueueSubmit2KHR, vk::PFN_vkQueueSubmit2,
+    (queue: vk::Queue, n: u32, submits: *const vk::SubmitInfo2<'_>, fence: vk::Fence) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe { submit2(t, d.tier.as_ref(), n, submits) } } });
+
+table! {
+    CreateBuffer => "vkCreateBuffer" => create_buffer,
+    DestroyBuffer => "vkDestroyBuffer" => destroy_buffer,
+    BindBufferMemory => "vkBindBufferMemory" => bind_buffer_memory,
+    BindBufferMemory2 => "vkBindBufferMemory2" => bind_buffer_memory2,
+    BindBufferMemory2KHR => "vkBindBufferMemory2KHR" => bind_buffer_memory2_khr,
+    GetBufferDeviceAddress => "vkGetBufferDeviceAddress" => get_buffer_device_address,
+    GetBufferDeviceAddressKHR => "vkGetBufferDeviceAddressKHR" => get_buffer_device_address_khr,
+    CreateImage => "vkCreateImage" => create_image,
+    DestroyImage => "vkDestroyImage" => destroy_image,
+    BindImageMemory => "vkBindImageMemory" => bind_image_memory,
+    BindImageMemory2 => "vkBindImageMemory2" => bind_image_memory2,
+    BindImageMemory2KHR => "vkBindImageMemory2KHR" => bind_image_memory2_khr,
+    CreateImageView => "vkCreateImageView" => create_image_view,
+    DestroyImageView => "vkDestroyImageView" => destroy_image_view,
+    CreateBufferView => "vkCreateBufferView" => create_buffer_view,
+    DestroyBufferView => "vkDestroyBufferView" => destroy_buffer_view,
+    CreateFramebuffer => "vkCreateFramebuffer" => create_framebuffer,
+    DestroyFramebuffer => "vkDestroyFramebuffer" => destroy_framebuffer,
+    AllocateDescriptorSets => "vkAllocateDescriptorSets" => allocate_descriptor_sets,
+    FreeDescriptorSets => "vkFreeDescriptorSets" => free_descriptor_sets,
+    ResetDescriptorPool => "vkResetDescriptorPool" => reset_descriptor_pool,
+    DestroyDescriptorPool => "vkDestroyDescriptorPool" => destroy_descriptor_pool,
+    UpdateDescriptorSets => "vkUpdateDescriptorSets" => update_descriptor_sets,
+    CreateDescriptorUpdateTemplate => "vkCreateDescriptorUpdateTemplate" => create_descriptor_update_template,
+    CreateDescriptorUpdateTemplateKHR => "vkCreateDescriptorUpdateTemplateKHR" => create_descriptor_update_template_khr,
+    DestroyDescriptorUpdateTemplate => "vkDestroyDescriptorUpdateTemplate" => destroy_descriptor_update_template,
+    DestroyDescriptorUpdateTemplateKHR => "vkDestroyDescriptorUpdateTemplateKHR" => destroy_descriptor_update_template_khr,
+    UpdateDescriptorSetWithTemplate => "vkUpdateDescriptorSetWithTemplate" => update_descriptor_set_with_template,
+    UpdateDescriptorSetWithTemplateKHR => "vkUpdateDescriptorSetWithTemplateKHR" => update_descriptor_set_with_template_khr,
+    AllocateCommandBuffers => "vkAllocateCommandBuffers" => allocate_command_buffers,
+    FreeCommandBuffers => "vkFreeCommandBuffers" => free_command_buffers,
+    ResetCommandBuffer => "vkResetCommandBuffer" => reset_command_buffer,
+    BeginCommandBuffer => "vkBeginCommandBuffer" => begin_command_buffer,
+    ResetCommandPool => "vkResetCommandPool" => reset_command_pool,
+    DestroyCommandPool => "vkDestroyCommandPool" => destroy_command_pool,
+    CmdBindDescriptorSets => "vkCmdBindDescriptorSets" => cmd_bind_descriptor_sets,
+    CmdPushDescriptorSetKHR => "vkCmdPushDescriptorSetKHR" => cmd_push_descriptor_set_khr,
+    CmdBindVertexBuffers => "vkCmdBindVertexBuffers" => cmd_bind_vertex_buffers,
+    CmdBindVertexBuffers2 => "vkCmdBindVertexBuffers2" => cmd_bind_vertex_buffers2,
+    CmdBindIndexBuffer => "vkCmdBindIndexBuffer" => cmd_bind_index_buffer,
+    CmdCopyBuffer => "vkCmdCopyBuffer" => cmd_copy_buffer,
+    CmdCopyImage => "vkCmdCopyImage" => cmd_copy_image,
+    CmdCopyBufferToImage => "vkCmdCopyBufferToImage" => cmd_copy_buffer_to_image,
+    CmdCopyImageToBuffer => "vkCmdCopyImageToBuffer" => cmd_copy_image_to_buffer,
+    CmdBlitImage => "vkCmdBlitImage" => cmd_blit_image,
+    CmdResolveImage => "vkCmdResolveImage" => cmd_resolve_image,
+    CmdClearColorImage => "vkCmdClearColorImage" => cmd_clear_color_image,
+    CmdClearDepthStencilImage => "vkCmdClearDepthStencilImage" => cmd_clear_depth_stencil_image,
+    CmdFillBuffer => "vkCmdFillBuffer" => cmd_fill_buffer,
+    CmdUpdateBuffer => "vkCmdUpdateBuffer" => cmd_update_buffer,
+    CmdCopyBuffer2 => "vkCmdCopyBuffer2" => cmd_copy_buffer2,
+    CmdCopyBuffer2KHR => "vkCmdCopyBuffer2KHR" => cmd_copy_buffer2_khr,
+    CmdCopyImage2 => "vkCmdCopyImage2" => cmd_copy_image2,
+    CmdCopyImage2KHR => "vkCmdCopyImage2KHR" => cmd_copy_image2_khr,
+    CmdCopyBufferToImage2 => "vkCmdCopyBufferToImage2" => cmd_copy_buffer_to_image2,
+    CmdCopyBufferToImage2KHR => "vkCmdCopyBufferToImage2KHR" => cmd_copy_buffer_to_image2_khr,
+    CmdCopyImageToBuffer2 => "vkCmdCopyImageToBuffer2" => cmd_copy_image_to_buffer2,
+    CmdCopyImageToBuffer2KHR => "vkCmdCopyImageToBuffer2KHR" => cmd_copy_image_to_buffer2_khr,
+    CmdBlitImage2 => "vkCmdBlitImage2" => cmd_blit_image2,
+    CmdBlitImage2KHR => "vkCmdBlitImage2KHR" => cmd_blit_image2_khr,
+    CmdResolveImage2 => "vkCmdResolveImage2" => cmd_resolve_image2,
+    CmdResolveImage2KHR => "vkCmdResolveImage2KHR" => cmd_resolve_image2_khr,
+    CmdDrawIndirect => "vkCmdDrawIndirect" => cmd_draw_indirect,
+    CmdDrawIndexedIndirect => "vkCmdDrawIndexedIndirect" => cmd_draw_indexed_indirect,
+    CmdDispatchIndirect => "vkCmdDispatchIndirect" => cmd_dispatch_indirect,
+    CmdDrawIndirectCount => "vkCmdDrawIndirectCount" => cmd_draw_indirect_count,
+    CmdDrawIndexedIndirectCount => "vkCmdDrawIndexedIndirectCount" => cmd_draw_indexed_indirect_count,
+    CmdBeginRenderPass => "vkCmdBeginRenderPass" => cmd_begin_render_pass,
+    CmdBeginRenderPass2 => "vkCmdBeginRenderPass2" => cmd_begin_render_pass2,
+    CmdBeginRenderPass2KHR => "vkCmdBeginRenderPass2KHR" => cmd_begin_render_pass2_khr,
+    CmdBeginRendering => "vkCmdBeginRendering" => cmd_begin_rendering,
+    CmdBeginRenderingKHR => "vkCmdBeginRenderingKHR" => cmd_begin_rendering_khr,
+    CmdExecuteCommands => "vkCmdExecuteCommands" => cmd_execute_commands,
+    QueueSubmit => "vkQueueSubmit" => queue_submit,
+    QueueSubmit2 => "vkQueueSubmit2" => queue_submit2,
+    QueueSubmit2KHR => "vkQueueSubmit2KHR" => queue_submit2_khr,
+}
+
+#[allow(dead_code)]
+fn _assert_cstr(_: &CStr) {}

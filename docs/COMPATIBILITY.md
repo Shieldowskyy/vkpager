@@ -41,3 +41,22 @@ layer's VRAM limit tiny so spilling is exercised without exhausting VRAM.
   `VK_ERROR_OUT_OF_DEVICE_MEMORY`, never pre-emptively. Moving images out of VRAM
   therefore needs sparse binding (M6).
 - `vkcube` in `tier` mode, default and tiny limits: runs normally, no validation errors.
+
+## Tracking overhead and signal check (M5, measured)
+
+RTX 3060 Ti, `tier` mode, release build, wall-clock cost measured inside the hooks
+(includes the two `Instant::now()` calls, so slightly pessimistic):
+
+| workload | tracked calls | cost per call | cost per submit |
+|----------|---------------|---------------|-----------------|
+| vkcube, 600 frames | ~5 per frame | 3-5 us | 16-26 us (~0.1-0.15% of a 16.7 ms frame) |
+
+This is a tiny workload; real engines issue orders of magnitude more tracked
+commands per frame, so re-measure with a real title in M8. Validation layer
+(stacked below): no errors.
+
+Signal correctness: `cargo xtask gpu-tests` runs the capped probe, which fills
+chunk *k* in submit *k*; the trace shows exactly one distinct memory object per
+submit, and replaying it into the policy (pools smaller than the working set)
+evicts and promotes with invariants intact. The same trace and a vkcube trace
+are committed as fixtures for `core/tests/replay.rs`.

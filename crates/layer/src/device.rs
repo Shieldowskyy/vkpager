@@ -70,11 +70,18 @@ unsafe fn try_create(
         let device_key = ffi::dispatch_key(vk::Handle::as_raw(handle) as usize);
         let tier = crate::memory::build_tier(&instance, physical_device);
         let next = crate::memory::resolve_next(next_gdpa, handle);
+        let track = tier.as_ref().map(|_| {
+            crate::track::Track::new(
+                crate::track::NextTable::resolve(next_gdpa, handle),
+                crate::config::get().trace_path.as_deref(),
+            )
+        });
         registry::insert_device(
             device_key,
             DeviceData {
                 fp,
                 next_get_device_proc_addr: next_gdpa,
+                track,
                 tier,
                 next,
             },
@@ -97,6 +104,10 @@ pub unsafe extern "system" fn destroy_device(
         // SAFETY: `device` is a valid dispatchable handle.
         let key = unsafe { ffi::dispatch_key(vk::Handle::as_raw(device) as usize) };
         if let Some(data) = registry::remove_device(key) {
+            if let (Some(track), Some(tier)) = (&data.track, &data.tier) {
+                track.flush();
+                log::info!("{}", track.summary(tier));
+            }
             if let Some(tier) = &data.tier {
                 let (vram, host, live) = tier.usage();
                 log::info!(

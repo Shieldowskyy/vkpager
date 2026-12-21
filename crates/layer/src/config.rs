@@ -34,6 +34,8 @@ pub struct LayerConfig {
     pub host_fraction: f64,
     /// VRAM reserved for other processes, in MiB.
     pub vram_headroom_mb: u64,
+    /// File that receives the per-submit access trace (`VKPAGER_TRACE`).
+    pub trace_path: Option<String>,
 }
 
 impl Default for LayerConfig {
@@ -43,6 +45,7 @@ impl Default for LayerConfig {
             vram_fraction: 0.90,
             host_fraction: 0.20,
             vram_headroom_mb: 0,
+            trace_path: None,
         }
     }
 }
@@ -94,6 +97,7 @@ impl LayerConfig {
                 d.host_fraction,
             ),
             vram_headroom_mb: headroom,
+            trace_path: get("VKPAGER_TRACE").filter(|p| !p.is_empty()),
         }
     }
 }

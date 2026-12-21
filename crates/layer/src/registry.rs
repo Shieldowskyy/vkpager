@@ -27,6 +27,8 @@ pub struct NextFns {
 pub struct DeviceData {
     /// Tiering state; `None` means pure pass-through for this device.
     pub tier: Option<crate::tier::Tier>,
+    /// Resource/usage tracking; present exactly when `tier` is.
+    pub track: Option<crate::track::Track>,
     /// Entry points of the next layer that our hooks forward to.
     pub next: NextFns,
     pub fp: ash::DeviceFnV1_0,

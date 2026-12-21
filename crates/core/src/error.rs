@@ -27,6 +27,12 @@ pub enum Error {
     /// A page was freed that the pool did not hand out.
     #[error("page was not allocated")]
     PageNotAllocated,
+    /// A trace line could not be parsed.
+    #[error("invalid trace at line {line}")]
+    InvalidTrace {
+        /// 1-based line number.
+        line: usize,
+    },
     /// Internal bookkeeping is inconsistent (a bug).
     #[error("invariant violated: {0}")]
     InvariantViolated(&'static str),

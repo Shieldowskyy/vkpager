@@ -106,6 +106,9 @@ pub unsafe extern "system" fn vkGetDeviceProcAddr(
         if let Some(f) = crate::memory::device_hook(cname.to_bytes(), &data) {
             return Some(f);
         }
+        if let Some(f) = crate::track::device_hook(cname.to_bytes(), &data) {
+            return Some(f);
+        }
         // SAFETY: forwarding to the next layer.
         unsafe { (data.next_get_device_proc_addr)(device, name) }
     })

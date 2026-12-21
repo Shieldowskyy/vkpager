@@ -80,7 +80,7 @@ fn heap_budgets(instance: &InstanceData, pd: vk::PhysicalDevice) -> Vec<u64> {
 ///
 /// # Safety
 /// `T` must be the function pointer type matching the name `f` was looked up by.
-unsafe fn cast_fn<T: Copy>(f: vk::PFN_vkVoidFunction) -> Option<T> {
+pub unsafe fn cast_fn<T: Copy>(f: vk::PFN_vkVoidFunction) -> Option<T> {
     debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of_val(&f));
     // SAFETY: guaranteed by the caller; both are plain function pointers.
     f.map(|f| unsafe { std::mem::transmute_copy::<unsafe extern "system" fn(), T>(&f) })
@@ -125,8 +125,13 @@ pub fn device_hook(name: &[u8], data: &DeviceData) -> vk::PFN_vkVoidFunction {
 }
 
 fn device_data(device: vk::Device) -> Option<Arc<DeviceData>> {
-    // SAFETY: `device` is a valid dispatchable handle given by the loader.
-    let key = unsafe { ffi::dispatch_key(vk::Handle::as_raw(device) as usize) };
+    device_data_for(device)
+}
+
+/// Finds the device data for any dispatchable handle (device, queue, command buffer).
+pub fn device_data_for<H: vk::Handle>(handle: H) -> Option<Arc<DeviceData>> {
+    // SAFETY: the loader hands us valid dispatchable handles.
+    let key = unsafe { ffi::dispatch_key(handle.as_raw() as usize) };
     registry::device(key)
 }
 
@@ -168,8 +173,38 @@ pub unsafe extern "system" fn allocate_memory(
         return forward(info);
     };
     // SAFETY: `info` is valid for the call.
-    guard_opt(|| unsafe { tiered_allocate(tier, &*info, &forward, out) })
-        .unwrap_or_else(|| forward(info))
+    let result = guard_opt(|| unsafe { tiered_allocate(tier, &*info, &forward, out) })
+        .unwrap_or_else(|| forward(info));
+    if result == vk::Result::SUCCESS {
+        if let Some(track) = data.track.as_ref() {
+            // SAFETY: success means `*out` holds the new handle; `info` is valid.
+            let (handle, size, pinned) = unsafe {
+                (
+                    vk::Handle::as_raw(*out),
+                    (*info).allocation_size,
+                    chain_pins((*info).p_next),
+                )
+            };
+            track.on_allocate(handle, size, pinned);
+        }
+    }
+    result
+}
+
+/// Memory shared with other APIs or addressed by raw pointers must stay put:
+/// anything beyond a priority hint or a dedicated-allocation marker pins it.
+unsafe fn chain_pins(mut next: *const c_void) -> bool {
+    const DEDICATED: vk::StructureType = vk::StructureType::MEMORY_DEDICATED_ALLOCATE_INFO;
+    while !next.is_null() {
+        let base = next.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: nodes of a valid pNext chain start with sType/pNext.
+        let (s_type, following) = unsafe { ((*base).s_type, (*base).p_next) };
+        if s_type != MEMORY_PRIORITY_ALLOCATE_INFO_EXT && s_type != DEDICATED {
+            return true;
+        }
+        next = following.cast();
+    }
+    false
 }
 
 unsafe fn tiered_allocate(
@@ -257,6 +292,9 @@ pub unsafe extern "system" fn free_memory(
     };
     if let Some(tier) = &data.tier {
         guard((), || tier.release_handle(vk::Handle::as_raw(memory)));
+    }
+    if let Some(track) = &data.track {
+        guard((), || track.on_free(vk::Handle::as_raw(memory)));
     }
     // SAFETY: forwarding application arguments unchanged.
     unsafe { (data.fp.free_memory)(device, memory, allocator) };

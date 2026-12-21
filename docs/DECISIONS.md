@@ -48,3 +48,12 @@ Format: date, decision, alternatives considered, reason.
 ## 2026-12-20: Only plain allocations are redirected
 - Dedicated, exported/imported, device-address and unknown `pNext` structures pass through (still counted against the VRAM budget).
 - `VK_EXT_memory_budget` is read only when the device supports it and the app requested Vulkan 1.1+; vkGetPhysicalDeviceMemoryProperties(2) are not modified.
+
+## 2026-12-20: Usage signal is memory-object granular
+- Decision: tracking resolves submits to `VkDeviceMemory` objects (not sub-ranges), because M4 moves whole allocations. Class is the strongest class of any bound resource and never downgrades.
+- Alternatives: per-resource ranges (needed once sparse paging moves pages, M6).
+- Reason: matches current granularity; cheap; conservative toward pinning.
+
+## 2026-12-20: Trace is first-sighting based
+- Decision: an allocation appears in the trace (`A` line) just before the first submit that references it, with its class at that moment; class upgrades afterwards are not replayed.
+- Reason: class is unknown at `vkAllocateMemory`. Never-referenced memory has no accesses and is irrelevant to policy.

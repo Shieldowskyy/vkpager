@@ -153,9 +153,9 @@ Each milestone: implement -> test -> run `cargo xtask check` (fmt, clippy, tests
 - Commit: `feat(layer): arena allocator with host-memory fallback`
 
 ### M5: Resource tracking and usage signal
-- [ ] Track buffers, images, views, descriptor sets, command buffers and submit serials
-- [ ] Infer per-submit referenced resources from descriptor sets, vertex/index buffers, attachments and transfers; mark pinned resources (BDA, attachments, swapchain, external)
-- [ ] Metrics/log output: residency per class, hot set size, tracking overhead
+- [x] Track buffers, images, views, descriptor sets, command buffers and submit serials
+- [x] Infer per-submit referenced resources from descriptor sets, vertex/index buffers, attachments and transfers; mark pinned resources (BDA, attachments, swapchain, external) *(coverage gaps listed in ARCHITECTURE.md)*
+- [x] Metrics/log output: residency per class, hot set size, tracking overhead
 - Acceptance: overhead measured and documented; policy receives a correct per-submit access stream in the simulator replay of a `testapp` run.
 - Commit: `feat(layer): resource and usage tracking`
 

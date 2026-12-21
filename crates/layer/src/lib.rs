@@ -27,6 +27,8 @@ mod platform;
 mod proc_addr;
 mod registry;
 mod tier;
+mod track;
+mod tracker;
 
 pub use proc_addr::{
     vkGetDeviceProcAddr, vkGetInstanceProcAddr, vkNegotiateLoaderLayerInterfaceVersion,

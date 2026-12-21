@@ -16,6 +16,7 @@ mod error;
 mod pool;
 mod table;
 mod tiering;
+mod trace;
 
 pub use budget::Budget;
 pub use clock::{Clock, ManualClock};
@@ -23,3 +24,4 @@ pub use error::Error;
 pub use pool::{PageLoc, PagePool, PoolId};
 pub use table::{AllocId, Allocation, ResourceClass};
 pub use tiering::{Config, Move, Stats, Tiering};
+pub use trace::{parse_trace, replay, ReplayReport, TraceEvent};

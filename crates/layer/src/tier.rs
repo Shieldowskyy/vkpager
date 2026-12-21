@@ -249,6 +249,12 @@ impl Tier {
         self.incompatible.load(Ordering::Relaxed)
     }
 
+    /// Pool an allocation was accounted in, if known.
+    #[must_use]
+    pub fn pool_of(&self, handle: u64) -> Option<Pool> {
+        self.state.lock().records.get(&handle).map(|r| r.1)
+    }
+
     /// `(vram_used, host_used, live_allocations)` for logging and tests.
     #[must_use]
     pub fn usage(&self) -> (u64, u64, usize) {
@@ -303,6 +309,7 @@ mod tests {
             vram_fraction: fraction,
             host_fraction: 0.5,
             vram_headroom_mb: 0,
+            trace_path: None,
         }
     }
 
