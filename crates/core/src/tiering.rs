@@ -273,7 +273,7 @@ impl Tiering {
                     .get(m.page_index)
                     .copied()
                     .ok_or(Error::InvalidSplit)?,
-                Err(Error::UnknownAllocation) => continue,
+                Err(Error::UnknownAllocation(_)) => continue,
                 Err(e) => return Err(e),
             };
             if cur != m.to {

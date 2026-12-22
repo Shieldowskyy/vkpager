@@ -27,85 +27,190 @@ multi-device, and multi-GPU compatibility). Next: **M9** (portability pass) and
 - `crates/core` — pure-Rust page pools, page table, LRU eviction policy, budget
   accounting, and trace replay (`#![forbid(unsafe_code)]`, no Vulkan dependency)
 - `crates/layer` — implicit Vulkan layer `cdylib` (loader negotiation, dispatch
-  firewall, allocation interception, usage tracking, sparse migration engine,
-  optional virtual VRAM reporting)
-- `crates/cli` — self-configuring `vkpager` launcher binary (auto-locates
-  `libvkpager_layer.so`, generates the implicit-layer manifest, sets env vars
-  and Steam/Proton paths, streams live logs to stderr)
+  firewall, allocation interception, usage tracking, sparse migration engine)
 - `crates/testapp` — deterministic CPU simulator (`--mode off|tier`) and
   hard-capped real-GPU suites (`gpu-probe`, `gpu-bench`, `gpu-soak`,
   `gpu-compat`)
 - `xtask` — build, check, and GPU test automation
 
-## Trying the layer
+## Quick Start (Simple Guide for Gamers)
 
-Build the release layer and launcher binary:
+When a game uses more VRAM than your graphics card physically has, it normally
+crashes (`VK_ERROR_OUT_OF_DEVICE_MEMORY`) or blocks High/Ultra textures.
+`vkpager` automatically spills excess textures and buffers into your system RAM
+so the game slows down slightly instead of crashing.
 
-```bash
-cargo build --release -p vkpager-layer -p vkpager
-```
+> **Important:** Use `vkpager` **only in single-player games** (or offline /
+> non-anti-cheat modes). Do **not** use it in online multiplayer titles with
+> anti-cheat (EAC, BattlEye, etc.).
 
-Launch any Vulkan game or app directly with `vkpager` — it automatically finds
-`libvkpager_layer.so`, writes `vkpager_layer.json` into your cache directory,
-sets `VK_ADD_IMPLICIT_LAYER_PATH`, `VKPAGER_ENABLE=1`, `VKPAGER_MODE=sparse`,
-and `VKPAGER_LOG=info`, and prints live migration status to the console:
+### 1. One-time install
 
-```bash
-./target/release/vkpager ./game --fullscreen
-```
-
-To advertise more VRAM than physically installed (e.g. to pass a game's minimum
-VRAM check on a low-VRAM GPU), use `--report-vram-mb`:
+Build `vkpager` and copy the launcher + Vulkan layer into your user folder (no
+`sudo` required):
 
 ```bash
-# Advertise real VRAM + pinned host spill pool automatically:
-./target/release/vkpager --report-vram-mb auto ./game
-
-# Or advertise a fixed virtual VRAM size in MiB (e.g. 16 GiB):
-./target/release/vkpager --report-vram-mb 16384 ./game
-```
-
-For single-player Proton/Steam titles (do **not** use with anti-cheat
-multiplayer titles), set Steam Launch Options to:
-
-```bash
-/path/to/vkpager %command%
-# or with virtual VRAM reporting:
-/path/to/vkpager --report-vram-mb auto %command%
-```
-
-When invoked under Steam/Proton, `vkpager` also appends the manifest and library
-directories to `PRESSURE_VESSEL_FILESYSTEMS_RO` automatically so Steam Linux
-Runtime (`sniper`) exposes them inside the container.
-
-You can also configure the layer manually via environment variables without the
-launcher (see [docs/CONFIG.md](docs/CONFIG.md)):
-
-```bash
+cargo build --release -p vkpager-layer
 mkdir -p /tmp/vkpager && sed "s|@LIBRARY_PATH@|$PWD/target/release/libvkpager_layer.so|" \
   crates/layer/manifest/vkpager_layer.json.in > /tmp/vkpager/vkpager_layer.json
-VK_ADD_IMPLICIT_LAYER_PATH=/tmp/vkpager VKPAGER_ENABLE=1 VKPAGER_MODE=sparse VKPAGER_LOG=info vkcube
+mkdir -p ~/.local/bin ~/.local/lib && \
+  cp target/release/vkpager ~/.local/bin/ && \
+  cp target/release/libvkpager_layer.so ~/.local/lib/
 ```
 
-Console log lines to look for with `VKPAGER_LOG=info` (default in the launcher;
-for Steam, add `PROTON_LOG=1` and check `~/steam-<appid>.log`):
+That's it — `vkpager` configures the Vulkan manifest and Steam container paths
+automatically every time you launch a game.
 
-- `sparse mode active` — sparse 2D/3D texture & buffer paging is active
-- `sparse status: vram=... ram=... migrated=...` — periodic live offload progress
-- `reporting virtual VRAM on heap ...` — virtual VRAM reporting is active
-- `tier mode active` — stage-1 allocation spilling only (e.g. Vulkan 1.0 apps)
-- `unified-memory device` or `bypassed` — pass-through (no-op)
+### 2. Run your game
 
-Useful safety and diagnostic variables (full reference in
+#### Steam (Proton / DXVK / VKD3D-Proton / Native Vulkan)
+
+Right-click the game in Steam → **Properties** → **General** → **Launch Options**:
+
+- **Stop out-of-VRAM crashes:**
+  ```bash
+  $HOME/.local/bin/vkpager %command%
+  ```
+- **Game refuses to start or locks texture settings ("Not enough VRAM"):**
+  ```bash
+  $HOME/.local/bin/vkpager --report-vram-mb auto %command%
+  ```
+  *(Or report a specific VRAM size in MB, e.g. 16 GB:
+  `$HOME/.local/bin/vkpager --report-vram-mb 16384 %command%`)*
+
+#### Heroic Games Launcher / Lutris
+
+Add `vkpager` as a wrapper command (use your full `/home/<username>` path, as
+launchers do not always expand `$HOME`):
+
+- **Heroic:** *Game Settings* → *Advanced* → *Wrapper command*:
+  `/home/<your-user>/.local/bin/vkpager` (add `--report-vram-mb auto` in wrapper arguments if needed)
+- **Lutris:** *Configure* → *System options* → *Command prefix*:
+  `/home/<your-user>/.local/bin/vkpager --report-vram-mb auto`
+
+#### Terminal / standalone game
+
+```bash
+~/.local/bin/vkpager ./game
+```
+
+### 3. Quick cheat-sheet (common scenarios)
+
+| Goal | Steam Launch Options |
+|------|----------------------|
+| Prevent crashes when VRAM runs out | `$HOME/.local/bin/vkpager %command%` |
+| Bypass minimum-VRAM checks / unlock Ultra textures | `$HOME/.local/bin/vkpager --report-vram-mb auto %command%` |
+| Fake 16 GB VRAM specifically | `$HOME/.local/bin/vkpager --report-vram-mb 16384 %command%` |
+| Allow using more system RAM (e.g. 35% on a 32+ GB RAM PC) | `$HOME/.local/bin/vkpager --host-fraction 0.35 --report-vram-mb auto %command%` |
+| Reduce PCIe transfer spikes during fast camera movement | `$HOME/.local/bin/vkpager --migrate-mbps 1024 %command%` |
+| Quiet mode (only print warnings/errors) | `$HOME/.local/bin/vkpager -q %command%` |
+| Temporarily disable `vkpager` without clearing options | `VKPAGER_DISABLE=1 $HOME/.local/bin/vkpager %command%` |
+
+### 4. How do I know it's working?
+
+- **From terminal:** you will see `[vkpager] launching ...` followed by
+  `sparse mode active`, and `sparse status: vram=... ram=... migrated=...` once
+  memory starts paging to RAM.
+- **On Steam:** prepend `PROTON_LOG=1` to your Launch Options
+  (`PROTON_LOG=1 $HOME/.local/bin/vkpager %command%`), launch the game, and open
+  `~/steam-<appid>.log` in your home folder to see the `vkpager` status lines.
+
+---
+
+## Advanced Guide (Power Users & Developers)
+
+### Launcher CLI reference
+
+```text
+vkpager [OPTIONS] [--] <COMMAND> [ARGS...]
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--mode <sparse\|tier\|passthrough\|off>` | `sparse` | `sparse`: 64 KiB sparse 2D/3D texture paging + buffer host spill (falls back to `tier` on Vulkan 1.0). `tier`: allocation-time host-RAM spill only. `passthrough` / `off`: no-op. |
+| `--report-vram-mb <off\|auto\|MB>` | `off` | Virtual VRAM size advertised to the application (`auto` = physical VRAM + pinned host spill pool; `<MB>` = fixed target floor such as `16384`). Never shrinks below physical VRAM. |
+| `--vram-fraction <0.0..1.0>` | `0.90` | Fraction of available VRAM budget usable before spilling/evicting to RAM. |
+| `--host-fraction <0.0..1.0>` | `0.20` | Fraction of total system RAM allowed for the pinned spill pool. |
+| `--vram-limit-mb <MB>` | unset | Hard cap on `vkpager`'s virtual VRAM pool in MiB (useful for deterministic overcommit testing without exhausting physical VRAM). |
+| `--migrate-mbps <MB/s>` | `2048` | Steady-state background migration bandwidth limit in MiB/s (`0` = unlimited; emergency evictions above the high watermark bypass pacing). |
+| `--log <off\|error\|warn\|info\|debug\|trace>` | `info` | Console (`stderr`) log verbosity. |
+| `-q`, `--quiet` | off | Suppresses the `[vkpager] launching ...` banner and defaults `--log` to `warn`. |
+| `--layer-lib <PATH>` | auto | Explicit path to `libvkpager_layer.so` (also overridable via `VKPAGER_LAYER_LIB`). |
+| `--manifest-dir <DIR>` | `~/.cache/vkpager/implicit_layer.d` | Directory where `vkpager_layer.json` is generated. |
+
+What `vkpager` sets up automatically:
+1. Locates `libvkpager_layer.so` (checks `--layer-lib`, `VKPAGER_LAYER_LIB`,
+   sibling `../lib`/`../lib64`, `./target/{release,debug}`, and system library
+   paths).
+2. Atomically writes `vkpager_layer.json` into `$XDG_CACHE_HOME/vkpager/implicit_layer.d`
+   (or `~/.cache/vkpager/implicit_layer.d`) and prepends it to
+   `VK_ADD_IMPLICIT_LAYER_PATH`.
+3. Under Steam/Proton (`STEAM_COMPAT_DATA_PATH` / `pressure-vessel`), appends
+   both the manifest directory and library directory to
+   `PRESSURE_VESSEL_FILESYSTEMS_RO` so Steam Linux Runtime (`sniper`) mounts
+   them inside the container.
+
+### Fine-tuning via environment variables
+
+All variables fall back safely to defaults on invalid input (full table in
 [docs/CONFIG.md](docs/CONFIG.md)):
 
-- `VKPAGER_DISABLE=1` — hard kill switch
-- `VKPAGER_REPORT_VRAM_MB=auto|<MB>` — opt-in virtual VRAM reporting
-- `VKPAGER_DENY_APPS=foo,bar*` — per-application bypass (compositors are
-  bypassed by default unless explicitly listed in `VKPAGER_ALLOW_APPS`)
-- `VKPAGER_VRAM_LIMIT_MB=64` — hard cap on the virtual VRAM pool for safe
-  overcommit testing without exhausting physical VRAM
-- `VKPAGER_LOG=off|error|warn|info|debug|trace` — stderr logging level
+- **Watermarks & desktop headroom:**
+  - `VKPAGER_VRAM_HEADROOM_MB=256` — physical VRAM reserved for Wayland/X11
+    compositors and background apps.
+  - `VKPAGER_HIGH_WATERMARK=95` / `VKPAGER_LOW_WATERMARK=85` — VRAM usage
+    percentages that trigger trimming to RAM and cap hot-page promotions.
+  - `VKPAGER_SPARSE_MIN_KB=256` — minimum resource size (min `64` KiB) eligible
+    for sparse residency.
+- **Safety, filtering & watchdog:**
+  - `VKPAGER_DISABLE=1` — hard kill switch (disables the layer at both Vulkan
+    loader and config levels).
+  - `VKPAGER_DENY_APPS=foo,bar*` / `VKPAGER_ALLOW_APPS=game.exe` — wildcard
+    process filtering (compositors are bypassed automatically unless listed in
+    `VKPAGER_ALLOW_APPS`).
+  - `VKPAGER_WATCHDOG_MS=2000` — timeline semaphore wait timeout; disables
+    further sparse migrations cleanly on timeout or `VK_ERROR_DEVICE_LOST`.
+- **Telemetry, tracing & D3D12 descriptor tracking:**
+  - `VKPAGER_STATUS_FILE=/tmp/vkpager.status` — rewritten ~1/s in `sparse` mode
+    with live pool statistics.
+  - `VKPAGER_TRACE=/tmp/game.trace` — records per-submit resource access traces
+    for deterministic offline replay (`vkpager-core`).
+  - `VKD3D_CONFIG=no_descriptor_buffer` — optional VKD3D-Proton flag for D3D12
+    games if tighter per-command descriptor tracking is desired over
+    `VK_EXT_descriptor_buffer`'s conservative submit-wide guard.
+
+### Manual setup (without the `vkpager` launcher)
+
+If you prefer loading the implicit Vulkan layer directly without the CLI wrapper
+(for example in custom test harnesses or system-wide packaging):
+
+```bash
+cargo build --release -p vkpager-layer
+mkdir -p /tmp/vkpager && sed "s|@LIBRARY_PATH@|$PWD/target/release/libvkpager_layer.so|" \
+  crates/layer/manifest/vkpager_layer.json.in > /tmp/vkpager/vkpager_layer.json
+
+VK_ADD_IMPLICIT_LAYER_PATH=/tmp/vkpager \
+  VKPAGER_ENABLE=1 \
+  VKPAGER_MODE=sparse \
+  VKPAGER_LOG=info \
+  vkcube
+```
+
+Safe overcommit test on a desktop GPU (caps `vkpager`'s virtual VRAM pool to
+64 MiB so paging is exercised without filling physical VRAM):
+
+```bash
+./target/release/vkpager --vram-limit-mb 64 ./your_vulkan_app
+```
+
+### Interpreting log messages
+
+- `sparse mode active` — sparse 2D/3D texture paging + buffer host spill active
+- `sparse status: vram=... ram=... migrated=...` — periodic live paging counters
+- `reporting virtual VRAM on heap ...` — virtual VRAM reporting enabled
+- `tier mode active` — stage-1 allocation spilling only (e.g. Vulkan 1.0 apps)
+- `unified-memory device` or `bypassed` — clean pass-through (integrated/UMA GPU
+  or filtered process)
 
 ## Development and verification
 
