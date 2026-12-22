@@ -79,6 +79,30 @@ pub fn compute_vram_limit_bytes(
     limit
 }
 
+/// Sums the live limit over VRAM heaps. `heap_sizes` holds 0 for heaps that are
+/// not VRAM, so system-RAM heaps never count. `None` if no budget sample is usable.
+#[must_use]
+pub fn sum_vram_limit_bytes(
+    cfg: &LayerConfig,
+    heap_sizes: &[u64],
+    samples: &[(u64, u64)],
+    our_vram_bytes: u64,
+) -> Option<u64> {
+    let limit = heap_sizes
+        .iter()
+        .zip(samples)
+        .filter(|(&size, &(budget, _))| size > 0 && budget > 0)
+        .map(|(&size, &(budget, usage))| {
+            compute_vram_limit_bytes(cfg, size, budget, usage, our_vram_bytes)
+        })
+        .reduce(u64::saturating_add)?;
+    // The user cap applies to the whole pool, not to each heap.
+    Some(
+        cfg.vram_limit_mb
+            .map_or(limit, |mb| limit.min(mb.saturating_mul(MIB))),
+    )
+}
+
 /// Per-device tiering state.
 pub struct Tier {
     fallback_type: u32,
@@ -254,6 +278,12 @@ impl Tier {
             total = total.saturating_add(budget.limit());
         }
         changed.then_some(total)
+    }
+
+    /// Heap indices that back pure `DEVICE_LOCAL` types, i.e. real VRAM.
+    #[must_use]
+    pub fn vram_heaps(&self) -> Vec<u32> {
+        self.state.lock().vram.keys().copied().collect()
     }
 
     /// Memory type index used for spilled allocations.
@@ -450,6 +480,22 @@ mod tests {
 
     fn tier() -> Tier {
         Tier::plan(&cfg(0.5), &discrete_gpu(), &[], Some(4000 * MIB)).unwrap()
+    }
+
+    #[test]
+    fn dynamic_limit_ignores_system_ram_heaps() {
+        let c = LayerConfig::default();
+        let (vram, ram) = (8192 * MIB, 17951 * MIB);
+        let samples = [(vram, 0), (ram, 0)];
+        assert_eq!(
+            sum_vram_limit_bytes(&c, &[vram, 0], &samples, 0),
+            Some(compute_vram_limit_bytes(&c, vram, vram, 0, 0))
+        );
+        // VRAM fully taken by others: the limit drops to 0 instead of staying stale.
+        assert_eq!(
+            sum_vram_limit_bytes(&c, &[vram, 0], &[(vram, vram), (ram, 0)], 0),
+            Some(0)
+        );
     }
 
     #[test]

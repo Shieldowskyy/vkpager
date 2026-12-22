@@ -80,6 +80,9 @@ impl SparseFns {
     }
 }
 
+/// Smallest effective sparse VRAM pool, unless the user cap is even lower.
+const MIN_POOL_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Lock 1 state: owns `Tiering`, `SlabArena`, virtual memories, and sparse resources.
 pub struct EngineState {
     pub tiering: Tiering,
@@ -100,7 +103,15 @@ pub struct EngineState {
 impl EngineState {
     fn recompute_limits(&mut self) {
         let pinned_pages = self.pinned_vram_bytes.div_ceil(PAGE_SIZE);
-        let eff_vram = self.vram_limit_pages.saturating_sub(pinned_pages);
+        // Keep a working set: a zero-page pool would evict every texture at once.
+        let cap_pages = crate::config::get()
+            .vram_limit_mb
+            .map_or(u64::MAX, |mb| mb.saturating_mul(1024 * 1024) / PAGE_SIZE);
+        let floor = (MIN_POOL_BYTES / PAGE_SIZE).min(cap_pages);
+        let eff_vram = self
+            .vram_limit_pages
+            .saturating_sub(pinned_pages)
+            .max(floor);
         self.tiering.set_limits(eff_vram, self.host_limit_pages);
     }
 }
@@ -193,8 +204,16 @@ impl SparseEngine {
         };
         let mut tiering = Tiering::new(&core_cfg, Box::new(MonotonicClock(Instant::now())));
         tiering.set_watermarks(cfg.low_watermark_pct, cfg.high_watermark_pct);
-        let heap_sizes: Vec<u64> = (0..mem_props.memory_heap_count as usize)
-            .map(|i| mem_props.memory_heaps[i].size)
+        // Non-VRAM heaps are zeroed so the dynamic budget ignores system RAM.
+        let vram_heaps = tier.vram_heaps();
+        let heap_sizes: Vec<u64> = (0..mem_props.memory_heap_count)
+            .map(|i| {
+                if vram_heaps.contains(&i) {
+                    mem_props.memory_heaps[i as usize].size
+                } else {
+                    0
+                }
+            })
             .collect();
         let fns = SparseFns::resolve(instance, gdpa, device);
         let sparse_buffers = probed.sparse_buffers;
@@ -1517,6 +1536,16 @@ impl SparseEngine {
         }
         if last_m > 0 && !self.watchdog.is_tripped() {
             let mut st = self.state.lock();
+            let stats = st.tiering.stats();
+            log::debug!(
+                "sparse migration: {} page move(s); pages vram={}/{} host={}/{}; total {} MiB",
+                moves.len(),
+                stats.vram_used,
+                stats.vram_limit,
+                stats.host_used,
+                stats.host_limit,
+                self.migrator.migrated_bytes.load(Ordering::Relaxed) >> 20,
+            );
             for m in &moves {
                 if let Some(r) = st.resources.get_mut(&m.alloc) {
                     r.ready_mig_serial = r.ready_mig_serial.max(last_m);
@@ -1554,6 +1583,35 @@ impl SparseEngine {
         }
     }
 
+    /// Writes a small human-readable snapshot, replacing the file atomically.
+    pub fn write_status(&self, path: &std::path::Path) {
+        const MIB: u64 = 1024 * 1024;
+        let (limit_pages, stats) = {
+            let st = self.state.lock();
+            (st.vram_limit_pages, st.tiering.stats())
+        };
+        let mib = |pages: u64| pages.saturating_mul(PAGE_SIZE) / MIB;
+        let text = format!(
+            "limit puli VRAM: {} MiB\nsparse w VRAM:   {} / {} MiB\nsparse w RAM:    {} / {} MiB\n\
+             przeniesiono:    {} MiB\nwatchdog:        {}\n",
+            mib(limit_pages),
+            mib(stats.vram_used),
+            mib(stats.vram_limit),
+            mib(stats.host_used),
+            mib(stats.host_limit),
+            self.migrator.migrated_bytes.load(Ordering::Relaxed) / MIB,
+            if self.watchdog.is_tripped() {
+                "ZADZIALAL (migracje wylaczone)"
+            } else {
+                "ok"
+            },
+        );
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     fn maybe_refresh_budget(&self) {
         let Some(prober) = &self.budget_prober else {
             return;
@@ -1572,21 +1630,11 @@ impl SparseEngine {
             .arena
             .vram_allocated_bytes()
             .saturating_add(st.pinned_vram_bytes);
-        let mut new_total_bytes = 0u64;
-        for (heap, &heap_size) in self.heap_sizes.iter().enumerate() {
-            if let Some(&(b, u)) = samples.get(heap) {
-                if b > 0 && heap_size > 0 {
-                    let lim = crate::tier::compute_vram_limit_bytes(cfg, heap_size, b, u, our_vram);
-                    new_total_bytes = new_total_bytes.saturating_add(lim);
-                }
-            }
-        }
-        if new_total_bytes == 0 {
+        let Some(new_total_bytes) =
+            crate::tier::sum_vram_limit_bytes(cfg, &self.heap_sizes, &samples, our_vram)
+        else {
             return;
-        }
-        if let Some(cap_mb) = cfg.vram_limit_mb {
-            new_total_bytes = new_total_bytes.min(cap_mb.saturating_mul(1024 * 1024));
-        }
+        };
         let new_pages = (new_total_bytes / PAGE_SIZE).max(1);
         if st.vram_limit_pages.abs_diff(new_pages) >= 64 {
             log::debug!(

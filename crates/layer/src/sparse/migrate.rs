@@ -1135,7 +1135,21 @@ pub fn run_worker(
     rx: mpsc::Receiver<WorkerMsg>,
     engine: std::sync::Arc<crate::sparse::SparseEngine>,
 ) {
-    while let Ok(msg) = rx.recv() {
+    const STATUS_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+    let status_path = std::env::var_os("VKPAGER_STATUS_FILE").filter(|p| !p.is_empty());
+    let mut last_status = std::time::Instant::now();
+    loop {
+        if let Some(path) = &status_path {
+            if last_status.elapsed() >= STATUS_PERIOD {
+                engine.write_status(std::path::Path::new(path));
+                last_status = std::time::Instant::now();
+            }
+        }
+        let msg = match rx.recv_timeout(STATUS_PERIOD) {
+            Ok(msg) => msg,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
         let mut submits = Vec::new();
         match msg {
             WorkerMsg::Shutdown => return,
