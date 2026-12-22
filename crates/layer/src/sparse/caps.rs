@@ -18,6 +18,9 @@ pub struct SparseCaps {
     /// Device supports `sparseResidencyImage2D` and our transfer queue can do
     /// graphics/compute layout transitions.
     pub sparse_images: bool,
+    /// Device supports `sparseResidencyImage3D` and our transfer queue can do
+    /// graphics/compute layout transitions.
+    pub sparse_images_3d: bool,
     /// Whether `VK_KHR_timeline_semaphore` must be added to enabled extensions.
     pub add_timeline_ext: bool,
     /// Whether the application enabled `VK_EXT_descriptor_buffer` on this device.
@@ -248,8 +251,9 @@ pub fn detect(
     }
     let has_buf = features.sparse_residency_buffer == vk::TRUE;
     let has_img = features.sparse_residency_image2_d == vk::TRUE;
-    if !has_buf && !has_img {
-        log::info!("device lacks sparseResidencyBuffer/Image2D; falling back to tier");
+    let has_img_3d = features.sparse_residency_image3_d == vk::TRUE;
+    if !has_buf && !has_img && !has_img_3d {
+        log::info!("device lacks sparseResidencyBuffer/Image2D/Image3D; falling back to tier");
         return None;
     }
 
@@ -278,10 +282,11 @@ pub fn detect(
         return None;
     };
     let sparse_images = has_img && queues.transfer_supports_gfx_or_compute;
-    if has_img && !sparse_images {
+    let sparse_images_3d = has_img_3d && queues.transfer_supports_gfx_or_compute;
+    if (has_img || has_img_3d) && !queues.transfer_supports_gfx_or_compute {
         log::info!("transfer queue lacks graphics/compute; disabling sparse optimal images");
     }
-    if !has_buf && !sparse_images {
+    if !has_buf && !sparse_images && !sparse_images_3d {
         log::info!("no usable sparse resource class after queue selection; falling back to tier");
         return None;
     }
@@ -289,6 +294,7 @@ pub fn detect(
     Some(SparseCaps {
         sparse_buffers: has_buf,
         sparse_images,
+        sparse_images_3d,
         add_timeline_ext: has_khr_ext,
         has_descriptor_buffer,
         queues,
@@ -329,6 +335,7 @@ struct SavedFeatures {
     orig_sparse_binding: vk::Bool32,
     orig_sparse_buf: vk::Bool32,
     orig_sparse_img: vk::Bool32,
+    orig_sparse_img_3d: vk::Bool32,
     vk12_ptr: *mut vk::PhysicalDeviceVulkan12Features<'static>,
     orig_vk12_timeline: vk::Bool32,
     ts_ptr: *mut vk::PhysicalDeviceTimelineSemaphoreFeatures<'static>,
@@ -342,6 +349,7 @@ impl SavedFeatures {
             orig_sparse_binding: vk::FALSE,
             orig_sparse_buf: vk::FALSE,
             orig_sparse_img: vk::FALSE,
+            orig_sparse_img_3d: vk::FALSE,
             vk12_ptr: std::ptr::null_mut(),
             orig_vk12_timeline: vk::FALSE,
             ts_ptr: std::ptr::null_mut(),
@@ -360,6 +368,7 @@ impl SavedFeatures {
                 (*self.features2_ptr).features.sparse_binding = self.orig_sparse_binding;
                 (*self.features2_ptr).features.sparse_residency_buffer = self.orig_sparse_buf;
                 (*self.features2_ptr).features.sparse_residency_image2_d = self.orig_sparse_img;
+                (*self.features2_ptr).features.sparse_residency_image3_d = self.orig_sparse_img_3d;
             }
             if !self.vk12_ptr.is_null() {
                 (*self.vk12_ptr).timeline_semaphore = self.orig_vk12_timeline;
@@ -475,12 +484,16 @@ pub unsafe fn create_augmented_device(
                     saved.orig_sparse_binding = (*f2).features.sparse_binding;
                     saved.orig_sparse_buf = (*f2).features.sparse_residency_buffer;
                     saved.orig_sparse_img = (*f2).features.sparse_residency_image2_d;
+                    saved.orig_sparse_img_3d = (*f2).features.sparse_residency_image3_d;
                     (*f2).features.sparse_binding = vk::TRUE;
                     if caps.sparse_buffers {
                         (*f2).features.sparse_residency_buffer = vk::TRUE;
                     }
                     if caps.sparse_images {
                         (*f2).features.sparse_residency_image2_d = vk::TRUE;
+                    }
+                    if caps.sparse_images_3d {
+                        (*f2).features.sparse_residency_image3_d = vk::TRUE;
                     }
                 }
             }
@@ -521,6 +534,9 @@ pub unsafe fn create_augmented_device(
     }
     if caps.sparse_images {
         local_features.sparse_residency_image2_d = vk::TRUE;
+    }
+    if caps.sparse_images_3d {
+        local_features.sparse_residency_image3_d = vk::TRUE;
     }
 
     let mut modified = *orig;

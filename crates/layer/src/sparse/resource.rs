@@ -25,6 +25,21 @@ pub fn is_vmem(raw: u64) -> bool {
     raw & VMEM_MASK == VMEM_TAG
 }
 
+/// Dedicated exact-sized driver backing allocated for one non-sparse resource
+/// bound to a virtual `VkDeviceMemory` (avoids materializing a 128-256 MiB
+/// sub-allocator chunk when sparse and non-sparse resources share a `vmem`).
+#[derive(Debug, Clone, Copy)]
+pub struct SubBacking {
+    /// Driver `VkDeviceMemory` handle bound at offset 0 for this resource.
+    pub memory: vk::DeviceMemory,
+    /// Allocation size in bytes.
+    pub size: u64,
+    /// True when allocated in VRAM (counted against `pinned_vram_bytes`).
+    pub in_vram: bool,
+    /// Virtual `vmem` raw handle this sub-backing belongs to.
+    pub vmem_handle: u64,
+}
+
 /// Virtual `VkDeviceMemory` record.
 pub struct VirtualMem {
     /// Requested allocation size in bytes.
@@ -33,10 +48,13 @@ pub struct VirtualMem {
     pub memory_type_index: u32,
     /// Permitted `VkMemoryAllocateFlags` (e.g. `DEVICE_ADDRESS`) to replay on materialization.
     pub alloc_flags: vk::MemoryAllocateFlags,
-    /// Real driver backing allocated lazily if a non-sparse resource binds here.
-    pub real_backing: Option<vk::DeviceMemory>,
+    /// Full-size real driver backing allocated lazily for aliasing non-sparse
+    /// resources: `(handle, actual_memory_type_index)`.
+    pub real_backing: Option<(vk::DeviceMemory, u32)>,
     /// Sparse `AllocId`s whose lifetime is associated with this `vmem`.
     pub bound_allocs: Vec<AllocId>,
+    /// Non-sparse `(is_buffer, raw_handle)` keys owning per-resource `SubBacking`s.
+    pub sub_backings: Vec<(bool, u64)>,
 }
 
 /// One sparse page/block of an `IMAGE_TILING_OPTIMAL` 2D image.
@@ -225,15 +243,24 @@ unsafe fn image_chain_is_eligible(mut next: *const c_void) -> bool {
     true
 }
 
-/// Checks whether a 2D image creation request is eligible to be made sparse.
+/// Checks whether a 2D or 3D image creation request is eligible to be made sparse.
 #[must_use]
-pub fn is_image_eligible(info: &vk::ImageCreateInfo<'_>, min_bytes: u64) -> bool {
+pub fn is_image_eligible(
+    info: &vk::ImageCreateInfo<'_>,
+    min_bytes: u64,
+    allow_2d: bool,
+    allow_3d: bool,
+) -> bool {
+    let type_ok = match info.image_type {
+        vk::ImageType::TYPE_2D => allow_2d && info.extent.depth == 1,
+        vk::ImageType::TYPE_3D => allow_3d && info.array_layers == 1,
+        _ => false,
+    };
     // SAFETY: `info` is a valid `VkImageCreateInfo` reference.
-    if !unsafe { image_chain_is_eligible(info.p_next) }
-        || info.image_type != vk::ImageType::TYPE_2D
+    if !type_ok
+        || !unsafe { image_chain_is_eligible(info.p_next) }
         || info.tiling != vk::ImageTiling::OPTIMAL
         || info.samples != vk::SampleCountFlags::TYPE_1
-        || info.extent.depth != 1
     {
         return false;
     }
@@ -263,11 +290,12 @@ pub fn is_image_eligible(info: &vk::ImageCreateInfo<'_>, min_bytes: u64) -> bool
     let est_bytes = blocks_x
         .saturating_mul(blocks_y)
         .saturating_mul(block_bytes)
+        .saturating_mul(u64::from(info.extent.depth))
         .saturating_mul(u64::from(info.array_layers));
     est_bytes >= min_bytes
 }
 
-/// Builds the list of sparse blocks for a 2D image across all array layers
+/// Builds the list of sparse blocks for a 2D or 3D image across all array layers
 /// and all mip levels prior to `mip_tail_first_lod`, clamping edge extents.
 #[must_use]
 pub fn build_image_blocks(
@@ -280,31 +308,37 @@ pub fn build_image_blocks(
     let mut blocks = Vec::new();
     let gw = granularity.width.max(1);
     let gh = granularity.height.max(1);
+    let gd = granularity.depth.max(1);
     let max_mip = mip_tail_first_lod.min(mip_levels);
     for layer in 0..array_layers {
         for mip in 0..max_mip {
             let mw = (extent.width >> mip).max(1);
             let mh = (extent.height >> mip).max(1);
+            let md = (extent.depth >> mip).max(1);
             let nx = mw.div_ceil(gw);
             let ny = mh.div_ceil(gh);
-            for by in 0..ny {
-                for bx in 0..nx {
-                    let ox = bx * gw;
-                    let oy = by * gh;
-                    blocks.push(ImageBlock {
-                        mip_level: mip,
-                        array_layer: layer,
-                        offset: vk::Offset3D {
-                            x: ox as i32,
-                            y: oy as i32,
-                            z: 0,
-                        },
-                        extent: vk::Extent3D {
-                            width: (mw - ox).min(gw),
-                            height: (mh - oy).min(gh),
-                            depth: 1,
-                        },
-                    });
+            let nz = md.div_ceil(gd);
+            for bz in 0..nz {
+                for by in 0..ny {
+                    for bx in 0..nx {
+                        let ox = bx * gw;
+                        let oy = by * gh;
+                        let oz = bz * gd;
+                        blocks.push(ImageBlock {
+                            mip_level: mip,
+                            array_layer: layer,
+                            offset: vk::Offset3D {
+                                x: ox as i32,
+                                y: oy as i32,
+                                z: oz as i32,
+                            },
+                            extent: vk::Extent3D {
+                                width: (mw - ox).min(gw),
+                                height: (mh - oy).min(gh),
+                                depth: (md - oz).min(gd),
+                            },
+                        });
+                    }
                 }
             }
         }
@@ -399,14 +433,24 @@ mod tests {
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST);
-        assert!(is_image_eligible(&good, 1024 * 1024));
+        assert!(is_image_eligible(&good, 1024 * 1024, true, false));
+        assert!(!is_image_eligible(&good, 1024 * 1024, false, true));
 
         let rt = good.usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED);
-        assert!(!is_image_eligible(&rt, 64 * 1024));
+        assert!(!is_image_eligible(&rt, 64 * 1024, true, true));
 
         let bc7 = good.format(vk::Format::BC7_UNORM_BLOCK);
-        assert!(!is_image_eligible(&bc7, 1024 * 1024)); // 256 KiB compressed
-        assert!(is_image_eligible(&bc7, 64 * 1024));
+        assert!(!is_image_eligible(&bc7, 1024 * 1024, true, true)); // 256 KiB compressed
+        assert!(is_image_eligible(&bc7, 64 * 1024, true, true));
+
+        // 3D volumetric texture (64x64x64 RGBA8 = 1 MiB) requires allow_3d.
+        let vol = good.image_type(vk::ImageType::TYPE_3D).extent(vk::Extent3D {
+            width: 64,
+            height: 64,
+            depth: 64,
+        });
+        assert!(!is_image_eligible(&vol, 1024 * 1024, true, false));
+        assert!(is_image_eligible(&vol, 1024 * 1024, false, true));
 
         // DXVK/VKD3D-Proton pattern: MUTABLE_FORMAT + VkImageFormatListCreateInfo.
         let view_formats = [vk::Format::R8G8B8A8_UNORM, vk::Format::R8G8B8A8_SRGB];
@@ -414,12 +458,12 @@ mod tests {
         let mutable = good
             .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
             .push_next(&mut fmt_list);
-        assert!(is_image_eligible(&mutable, 1024 * 1024));
+        assert!(is_image_eligible(&mutable, 1024 * 1024, true, true));
 
         // External memory images must stay ineligible even with valid format/size.
         let mut ext = vk::ExternalMemoryImageCreateInfo::default();
         let external = good.push_next(&mut ext);
-        assert!(!is_image_eligible(&external, 64 * 1024));
+        assert!(!is_image_eligible(&external, 64 * 1024, true, true));
     }
 
     #[test]
@@ -450,5 +494,54 @@ mod tests {
         assert_eq!(blocks[6].mip_level, 1);
         assert_eq!(blocks[7].extent.width, 22);
         assert_eq!(blocks[7].extent.height, 100);
+    }
+
+    #[test]
+    fn builds_3d_blocks_with_depth_clamping() {
+        // 48x32x24 with 32x32x16 granularity -> 2x1x2 = 4 blocks on mip 0;
+        // mip 1 = 24x16x12 -> 1x1x1 = 1 block.
+        let blocks = build_image_blocks(
+            vk::Extent3D {
+                width: 48,
+                height: 32,
+                depth: 24,
+            },
+            4,
+            1,
+            2,
+            vk::Extent3D {
+                width: 32,
+                height: 32,
+                depth: 16,
+            },
+        );
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0].offset, vk::Offset3D { x: 0, y: 0, z: 0 });
+        assert_eq!(
+            blocks[0].extent,
+            vk::Extent3D {
+                width: 32,
+                height: 32,
+                depth: 16,
+            }
+        );
+        assert_eq!(blocks[3].offset, vk::Offset3D { x: 32, y: 0, z: 16 });
+        assert_eq!(
+            blocks[3].extent,
+            vk::Extent3D {
+                width: 16,
+                height: 32,
+                depth: 8,
+            }
+        );
+        assert_eq!(blocks[4].mip_level, 1);
+        assert_eq!(
+            blocks[4].extent,
+            vk::Extent3D {
+                width: 24,
+                height: 16,
+                depth: 12,
+            }
+        );
     }
 }

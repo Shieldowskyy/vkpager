@@ -21,7 +21,9 @@ use crate::guard::{guard, guard_opt};
 use crate::memory::{cast_fn, device_data_for};
 use crate::registry::DeviceData;
 use crate::tier::{Pool, Tier};
-use crate::tracker::{Ref, SubmitAccess, TemplateEntry, Tracker};
+use crate::tracker::{
+    ImageViewRange, LayoutTransition, Ref, SubmitAccess, TemplateEntry, Tracker,
+};
 
 /// Submits between two debug-level statistics lines.
 const STATS_EVERY: u64 = 256;
@@ -423,6 +425,11 @@ pub unsafe extern "system" fn destroy_buffer(
         guard((), || s.on_destroy_resource(true, buffer.as_raw()));
     }
     unsafe { next(device, buffer, alloc) };
+    if let (Some(s), Some(tier)) = (d.sparse.as_ref(), d.tier.as_ref()) {
+        guard((), || {
+            s.free_sub_backing(device, &d.fp, tier, true, buffer.as_raw());
+        });
+    }
     let start = Instant::now();
     guard((), || t.tracker.destroy_buffer(buffer.as_raw()));
     t.add_time(start.elapsed());
@@ -493,10 +500,18 @@ unsafe fn bind_buffers2(
                 let r = if let Some(sr) = s.try_bind_sparse_buffer(i.buffer, i.memory) {
                     sr
                 } else if crate::sparse::resource::is_vmem(i.memory.as_raw()) {
-                    match s.materialize_for_buffer(device, &d.fp, tier, i.buffer, i.memory) {
-                        Ok(real) => {
+                    match s.materialize_for_buffer(
+                        device,
+                        &d.fp,
+                        tier,
+                        i.buffer,
+                        i.memory,
+                        i.memory_offset,
+                    ) {
+                        Ok((real, real_offset)) => {
                             let mut patched = *i;
                             patched.memory = real;
+                            patched.memory_offset = real_offset;
                             // SAFETY: preserve `i.p_next` while replacing virtual handle.
                             unsafe { next(device, 1, &patched) }
                         }
@@ -611,8 +626,14 @@ pub unsafe extern "system" fn create_image(
                     (*info).p_next,
                     &[vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO],
                 ) || (*info).tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
+                let raw_img = (*out).as_raw();
                 t.tracker
-                    .create_image((*out).as_raw(), (*info).usage.as_raw(), pinned);
+                    .create_image(raw_img, (*info).usage.as_raw(), pinned);
+                if (*info).flags.contains(vk::ImageCreateFlags::ALIAS) {
+                    if let Some(s) = d.sparse.as_ref() {
+                        s.note_aliasing_image(raw_img);
+                    }
+                }
             }
         }
     });
@@ -644,6 +665,11 @@ pub unsafe extern "system" fn destroy_image(
         guard((), || s.on_destroy_resource(false, image.as_raw()));
     }
     unsafe { next(device, image, alloc) };
+    if let (Some(s), Some(tier)) = (d.sparse.as_ref(), d.tier.as_ref()) {
+        guard((), || {
+            s.free_sub_backing(device, &d.fp, tier, false, image.as_raw());
+        });
+    }
     let start = Instant::now();
     guard((), || t.tracker.destroy_image(image.as_raw()));
     t.add_time(start.elapsed());
@@ -711,10 +737,18 @@ unsafe fn bind_images2(
                     if let Some(sr) = s.try_bind_sparse_image(i.image, i.memory) {
                         sr
                     } else if crate::sparse::resource::is_vmem(i.memory.as_raw()) {
-                        match s.materialize_for_image(device, &d.fp, tier, i.image, i.memory) {
-                            Ok(real) => {
+                        match s.materialize_for_image(
+                            device,
+                            &d.fp,
+                            tier,
+                            i.image,
+                            i.memory,
+                            i.memory_offset,
+                        ) {
+                            Ok((real, real_offset)) => {
                                 let mut patched = *i;
                                 patched.memory = real;
+                                patched.memory_offset = real_offset;
                                 // SAFETY: preserve `i.p_next` while replacing virtual handle.
                                 unsafe { next(device, 1, &patched) }
                             }
@@ -798,10 +832,25 @@ pub unsafe extern "system" fn bind_image_memory2_khr(
     unsafe { bind_images2(&d, device, next, t, count, infos) }
 }
 
-// Views and framebuffers.
+// Views, framebuffers, and render passes.
 hook!(create_image_view, CreateImageView, vk::PFN_vkCreateImageView,
     (device: vk::Device, info: *const vk::ImageViewCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::ImageView) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { unsafe { t.tracker.create_view((*out).as_raw(), Ref::Image((*info).image.as_raw())); } } });
+    |d, t, res| { if res == OK { unsafe {
+        let view = (*out).as_raw();
+        let img = (*info).image.as_raw();
+        let sr = (*info).subresource_range;
+        t.tracker.create_view(view, Ref::Image(img));
+        t.tracker.create_image_view_range(
+            view,
+            ImageViewRange {
+                image: img,
+                base_mip: sr.base_mip_level,
+                level_count: sr.level_count,
+                base_layer: sr.base_array_layer,
+                layer_count: sr.layer_count,
+            },
+        );
+    } } });
 hook!(destroy_image_view, DestroyImageView, vk::PFN_vkDestroyImageView,
     (device: vk::Device, view: vk::ImageView, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_view(view.as_raw()); });
 hook!(create_buffer_view, CreateBufferView, vk::PFN_vkCreateBufferView,
@@ -821,6 +870,35 @@ hook!(create_framebuffer, CreateFramebuffer, vk::PFN_vkCreateFramebuffer,
     } } });
 hook!(destroy_framebuffer, DestroyFramebuffer, vk::PFN_vkDestroyFramebuffer,
     (device: vk::Device, fb: vk::Framebuffer, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_framebuffer(fb.as_raw()); });
+hook!(create_render_pass, CreateRenderPass, vk::PFN_vkCreateRenderPass,
+    (device: vk::Device, info: *const vk::RenderPassCreateInfo<'_>, alloc: Alloc<'_>, out: *mut vk::RenderPass) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let layouts = slice((*info).p_attachments, (*info).attachment_count)
+            .iter()
+            .map(|a| a.final_layout.as_raw())
+            .collect();
+        t.tracker.create_render_pass((*out).as_raw(), layouts);
+    } } });
+hook!(create_render_pass2, CreateRenderPass2, vk::PFN_vkCreateRenderPass2,
+    (device: vk::Device, info: *const vk::RenderPassCreateInfo2<'_>, alloc: Alloc<'_>, out: *mut vk::RenderPass) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let layouts = slice((*info).p_attachments, (*info).attachment_count)
+            .iter()
+            .map(|a| a.final_layout.as_raw())
+            .collect();
+        t.tracker.create_render_pass((*out).as_raw(), layouts);
+    } } });
+hook!(create_render_pass2_khr, CreateRenderPass2KHR, vk::PFN_vkCreateRenderPass2,
+    (device: vk::Device, info: *const vk::RenderPassCreateInfo2<'_>, alloc: Alloc<'_>, out: *mut vk::RenderPass) -> vk::Result, ERR,
+    |d, t, res| { if res == OK { unsafe {
+        let layouts = slice((*info).p_attachments, (*info).attachment_count)
+            .iter()
+            .map(|a| a.final_layout.as_raw())
+            .collect();
+        t.tracker.create_render_pass((*out).as_raw(), layouts);
+    } } });
+hook!(destroy_render_pass, DestroyRenderPass, vk::PFN_vkDestroyRenderPass,
+    (device: vk::Device, rp: vk::RenderPass, alloc: Alloc<'_>), |d, t| { t.tracker.destroy_render_pass(rp.as_raw()); });
 
 // Descriptor sets.
 hook!(allocate_descriptor_sets, AllocateDescriptorSets, vk::PFN_vkAllocateDescriptorSets,
@@ -1038,6 +1116,13 @@ cmd_hook!(cmd_push_descriptor_set_with_template, CmdPushDescriptorSetWithTemplat
 cmd_hook!(cmd_push_descriptor_set_with_template_khr, CmdPushDescriptorSetWithTemplateKHR, vk::PFN_vkCmdPushDescriptorSetWithTemplateKHR,
     (template: vk::DescriptorUpdateTemplate, layout: vk::PipelineLayout, set: u32, data: *const c_void),
     |t, c| { unsafe { apply_push_template(t, c, template.as_raw(), data) } });
+cmd_hook!(cmd_bind_descriptor_buffers_ext, CmdBindDescriptorBuffersEXT, vk::PFN_vkCmdBindDescriptorBuffersEXT,
+    (buffer_count: u32, infos: *const vk::DescriptorBufferBindingInfoEXT<'_>),
+    |t, c| {
+        if buffer_count > 0 {
+            t.tracker.cmd_uses_descriptor_buffer(c);
+        }
+    });
 
 unsafe fn bind_vertex(t: &Track, c: u64, buffers: *const vk::Buffer, n: u32) {
     // SAFETY: `n` valid buffers.
@@ -1190,20 +1275,46 @@ cmd_hook!(cmd_draw_indexed_indirect_count_khr, CmdDrawIndexedIndirectCountKHR, v
 unsafe fn begin_pass(t: &Track, c: u64, info: *const vk::RenderPassBeginInfo<'_>) {
     // SAFETY: valid begin info.
     unsafe {
-        for v in t.tracker.framebuffer_views((*info).framebuffer.as_raw()) {
-            t.tracker.cmd_ref(c, Ref::ImageView(v));
+        let mut attach_views = t.tracker.framebuffer_views((*info).framebuffer.as_raw());
+        for &v in &attach_views {
+            if v != 0 {
+                t.tracker.cmd_ref(c, Ref::ImageView(v));
+            }
         }
         let mut p = (*info).p_next;
         while !p.is_null() {
             let base = p.cast::<vk::BaseInStructure<'_>>();
             if (*base).s_type == vk::StructureType::RENDER_PASS_ATTACHMENT_BEGIN_INFO {
                 let a = &*p.cast::<vk::RenderPassAttachmentBeginInfo<'_>>();
+                attach_views.clear();
                 for v in slice(a.p_attachments, a.attachment_count) {
                     view!(t, c, v);
+                    attach_views.push(v.as_raw());
                 }
             }
             p = (*base).p_next.cast();
         }
+        let final_layouts = t
+            .tracker
+            .render_pass_final_layouts((*info).render_pass.as_raw());
+        let mut pending = Vec::new();
+        for (v, final_layout) in attach_views.into_iter().zip(final_layouts) {
+            if v == 0 || final_layout == vk::ImageLayout::UNDEFINED.as_raw() {
+                continue;
+            }
+            if let Some(r) = t.tracker.image_view_range(v) {
+                pending.push(LayoutTransition {
+                    image: r.image,
+                    base_mip: r.base_mip,
+                    level_count: r.level_count,
+                    base_layer: r.base_layer,
+                    layer_count: r.layer_count,
+                    new_layout: final_layout,
+                    dst_queue_family: vk::QUEUE_FAMILY_IGNORED,
+                });
+            }
+        }
+        t.tracker.cmd_begin_pass_layouts(c, pending);
     }
 }
 cmd_hook!(cmd_begin_render_pass, CmdBeginRenderPass, vk::PFN_vkCmdBeginRenderPass,
@@ -1212,6 +1323,12 @@ cmd_hook!(cmd_begin_render_pass2, CmdBeginRenderPass2, vk::PFN_vkCmdBeginRenderP
     (info: *const vk::RenderPassBeginInfo<'_>, sub: *const vk::SubpassBeginInfo<'_>), |t, c| { unsafe { begin_pass(t, c, info) } });
 cmd_hook!(cmd_begin_render_pass2_khr, CmdBeginRenderPass2KHR, vk::PFN_vkCmdBeginRenderPass2,
     (info: *const vk::RenderPassBeginInfo<'_>, sub: *const vk::SubpassBeginInfo<'_>), |t, c| { unsafe { begin_pass(t, c, info) } });
+cmd_hook!(cmd_end_render_pass, CmdEndRenderPass, vk::PFN_vkCmdEndRenderPass,
+    (), |t, c| { t.tracker.cmd_end_pass_layouts(c); });
+cmd_hook!(cmd_end_render_pass2, CmdEndRenderPass2, vk::PFN_vkCmdEndRenderPass2,
+    (sub: *const vk::SubpassEndInfo<'_>), |t, c| { t.tracker.cmd_end_pass_layouts(c); });
+cmd_hook!(cmd_end_render_pass2_khr, CmdEndRenderPass2KHR, vk::PFN_vkCmdEndRenderPass2,
+    (sub: *const vk::SubpassEndInfo<'_>), |t, c| { t.tracker.cmd_end_pass_layouts(c); });
 
 unsafe fn begin_rendering(t: &Track, c: u64, info: *const vk::RenderingInfo<'_>) {
     // SAFETY: valid rendering info and attachment pointers.
@@ -1240,6 +1357,34 @@ cmd_hook!(cmd_execute_commands, CmdExecuteCommands, vk::PFN_vkCmdExecuteCommands
     (n: u32, cmds: *const vk::CommandBuffer),
     |t, c| { unsafe { for s in slice(cmds, n) { t.tracker.cmd_ref(c, Ref::Secondary(s.as_raw())); } } });
 
+fn record_buf_barriers(t: &Track, c: u64, barriers: &[vk::BufferMemoryBarrier<'_>]) {
+    for b in barriers {
+        if b.buffer.as_raw() != 0 {
+            buf!(t, c, b.buffer);
+        }
+    }
+}
+
+fn record_img_barriers(t: &Track, c: u64, barriers: &[vk::ImageMemoryBarrier<'_>]) {
+    for b in barriers {
+        if b.image.as_raw() != 0 {
+            img!(t, c, b.image);
+        }
+        t.tracker.cmd_image_layout(
+            c,
+            LayoutTransition {
+                image: b.image.as_raw(),
+                base_mip: b.subresource_range.base_mip_level,
+                level_count: b.subresource_range.level_count,
+                base_layer: b.subresource_range.base_array_layer,
+                layer_count: b.subresource_range.layer_count,
+                new_layout: b.new_layout.as_raw(),
+                dst_queue_family: b.dst_queue_family_index,
+            },
+        );
+    }
+}
+
 cmd_hook!(cmd_pipeline_barrier, CmdPipelineBarrier, vk::PFN_vkCmdPipelineBarrier,
 (
     src_stage: vk::PipelineStageFlags,
@@ -1254,9 +1399,28 @@ cmd_hook!(cmd_pipeline_barrier, CmdPipelineBarrier, vk::PFN_vkCmdPipelineBarrier
 ),
 |t, c| {
     unsafe {
-        for b in slice(img_barriers, img_count) {
-            t.tracker.cmd_image_layout(c, b.image.as_raw(), b.new_layout.as_raw());
-        }
+        record_buf_barriers(t, c, slice(buf_barriers, buf_count));
+        record_img_barriers(t, c, slice(img_barriers, img_count));
+    }
+});
+
+cmd_hook!(cmd_wait_events, CmdWaitEvents, vk::PFN_vkCmdWaitEvents,
+(
+    event_count: u32,
+    events: *const vk::Event,
+    src_stage: vk::PipelineStageFlags,
+    dst_stage: vk::PipelineStageFlags,
+    mem_count: u32,
+    mem_barriers: *const vk::MemoryBarrier<'_>,
+    buf_count: u32,
+    buf_barriers: *const vk::BufferMemoryBarrier<'_>,
+    img_count: u32,
+    img_barriers: *const vk::ImageMemoryBarrier<'_>
+),
+|t, c| {
+    unsafe {
+        record_buf_barriers(t, c, slice(buf_barriers, buf_count));
+        record_img_barriers(t, c, slice(img_barriers, img_count));
     }
 });
 
@@ -1267,9 +1431,27 @@ unsafe fn record_barrier2(t: &Track, c: u64, dep: *const vk::DependencyInfo<'_>)
     // SAFETY: `dep` is a valid dependency info for the call.
     unsafe {
         let dep = &*dep;
+        for b in slice(dep.p_buffer_memory_barriers, dep.buffer_memory_barrier_count) {
+            if b.buffer.as_raw() != 0 {
+                buf!(t, c, b.buffer);
+            }
+        }
         for b in slice(dep.p_image_memory_barriers, dep.image_memory_barrier_count) {
-            t.tracker
-                .cmd_image_layout(c, b.image.as_raw(), b.new_layout.as_raw());
+            if b.image.as_raw() != 0 {
+                img!(t, c, b.image);
+            }
+            t.tracker.cmd_image_layout(
+                c,
+                LayoutTransition {
+                    image: b.image.as_raw(),
+                    base_mip: b.subresource_range.base_mip_level,
+                    level_count: b.subresource_range.level_count,
+                    base_layer: b.subresource_range.base_array_layer,
+                    layer_count: b.subresource_range.layer_count,
+                    new_layout: b.new_layout.as_raw(),
+                    dst_queue_family: b.dst_queue_family_index,
+                },
+            );
         }
     }
 }
@@ -1277,6 +1459,12 @@ cmd_hook!(cmd_pipeline_barrier2, CmdPipelineBarrier2, vk::PFN_vkCmdPipelineBarri
     (dep: *const vk::DependencyInfo<'_>), |t, c| { unsafe { record_barrier2(t, c, dep) } });
 cmd_hook!(cmd_pipeline_barrier2_khr, CmdPipelineBarrier2KHR, vk::PFN_vkCmdPipelineBarrier2,
     (dep: *const vk::DependencyInfo<'_>), |t, c| { unsafe { record_barrier2(t, c, dep) } });
+cmd_hook!(cmd_wait_events2, CmdWaitEvents2, vk::PFN_vkCmdWaitEvents2,
+    (event_count: u32, events: *const vk::Event, deps: *const vk::DependencyInfo<'_>),
+    |t, c| { unsafe { for dep in slice(deps, event_count) { record_barrier2(t, c, dep); } } });
+cmd_hook!(cmd_wait_events2_khr, CmdWaitEvents2KHR, vk::PFN_vkCmdWaitEvents2,
+    (event_count: u32, events: *const vk::Event, deps: *const vk::DependencyInfo<'_>),
+    |t, c| { unsafe { for dep in slice(deps, event_count) { record_barrier2(t, c, dep); } } });
 
 // Submits: one serial per call.
 /// Hook for `vkQueueSubmit`.
@@ -1434,6 +1622,10 @@ table! {
     DestroyBufferView => "vkDestroyBufferView" => destroy_buffer_view,
     CreateFramebuffer => "vkCreateFramebuffer" => create_framebuffer,
     DestroyFramebuffer => "vkDestroyFramebuffer" => destroy_framebuffer,
+    CreateRenderPass => "vkCreateRenderPass" => create_render_pass,
+    CreateRenderPass2 => "vkCreateRenderPass2" => create_render_pass2,
+    CreateRenderPass2KHR => "vkCreateRenderPass2KHR" => create_render_pass2_khr,
+    DestroyRenderPass => "vkDestroyRenderPass" => destroy_render_pass,
     AllocateDescriptorSets => "vkAllocateDescriptorSets" => allocate_descriptor_sets,
     FreeDescriptorSets => "vkFreeDescriptorSets" => free_descriptor_sets,
     ResetDescriptorPool => "vkResetDescriptorPool" => reset_descriptor_pool,
@@ -1456,6 +1648,7 @@ table! {
     CmdPushDescriptorSetKHR => "vkCmdPushDescriptorSetKHR" => cmd_push_descriptor_set_khr,
     CmdPushDescriptorSetWithTemplate => "vkCmdPushDescriptorSetWithTemplate" => cmd_push_descriptor_set_with_template,
     CmdPushDescriptorSetWithTemplateKHR => "vkCmdPushDescriptorSetWithTemplateKHR" => cmd_push_descriptor_set_with_template_khr,
+    CmdBindDescriptorBuffersEXT => "vkCmdBindDescriptorBuffersEXT" => cmd_bind_descriptor_buffers_ext,
     CmdBindVertexBuffers => "vkCmdBindVertexBuffers" => cmd_bind_vertex_buffers,
     CmdBindVertexBuffers2 => "vkCmdBindVertexBuffers2" => cmd_bind_vertex_buffers2,
     CmdBindIndexBuffer => "vkCmdBindIndexBuffer" => cmd_bind_index_buffer,
@@ -1491,12 +1684,18 @@ table! {
     CmdBeginRenderPass => "vkCmdBeginRenderPass" => cmd_begin_render_pass,
     CmdBeginRenderPass2 => "vkCmdBeginRenderPass2" => cmd_begin_render_pass2,
     CmdBeginRenderPass2KHR => "vkCmdBeginRenderPass2KHR" => cmd_begin_render_pass2_khr,
+    CmdEndRenderPass => "vkCmdEndRenderPass" => cmd_end_render_pass,
+    CmdEndRenderPass2 => "vkCmdEndRenderPass2" => cmd_end_render_pass2,
+    CmdEndRenderPass2KHR => "vkCmdEndRenderPass2KHR" => cmd_end_render_pass2_khr,
     CmdBeginRendering => "vkCmdBeginRendering" => cmd_begin_rendering,
     CmdBeginRenderingKHR => "vkCmdBeginRenderingKHR" => cmd_begin_rendering_khr,
     CmdExecuteCommands => "vkCmdExecuteCommands" => cmd_execute_commands,
     CmdPipelineBarrier => "vkCmdPipelineBarrier" => cmd_pipeline_barrier,
     CmdPipelineBarrier2 => "vkCmdPipelineBarrier2" => cmd_pipeline_barrier2,
     CmdPipelineBarrier2KHR => "vkCmdPipelineBarrier2KHR" => cmd_pipeline_barrier2_khr,
+    CmdWaitEvents => "vkCmdWaitEvents" => cmd_wait_events,
+    CmdWaitEvents2 => "vkCmdWaitEvents2" => cmd_wait_events2,
+    CmdWaitEvents2KHR => "vkCmdWaitEvents2KHR" => cmd_wait_events2_khr,
     QueueSubmit => "vkQueueSubmit" => queue_submit,
     QueueSubmit2 => "vkQueueSubmit2" => queue_submit2,
     QueueSubmit2KHR => "vkQueueSubmit2KHR" => queue_submit2_khr,

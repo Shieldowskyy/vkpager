@@ -168,18 +168,24 @@ Wine (`wine-11.0 (Staging)`) with Proton's bundled `d3d11.dll`, `dxgi.dll`,
   exposing virtual `vmem` handles to the driver.
 
 **Known limitations and workarounds:**
-- **NVIDIA sparse buffers are VRAM-only (`buf_bits=0x2`):** only 2D optimal color
-  images expose a host sparse memory type (`img_bits=0x3`). Non-sparse buffers
-  automatically use host-spill fallback on `memoryTypes[3]` when over budget.
-- **Pinned resource classes:** 1D/3D images, MSAA, render targets, depth-stencil
+- **NVIDIA sparse buffers are VRAM-only (`buf_bits=0x2`):** 2D and 3D optimal
+  color images expose a host sparse memory type (`img_bits=0x3`). Non-sparse
+  buffers automatically use host-spill fallback on `memoryTypes[3]` when over
+  budget.
+- **Pinned resource classes:** 1D images, MSAA, render targets, depth-stencil
   attachments, swapchain images, external/imported/exported memory, DRM format
   modifiers, non-standard block sizes, opaque mip tails, BDA buffers, and UBOs
   are pinned in VRAM rather than paged sparsely.
-- **`VK_EXT_descriptor_buffer` coarse sync:** when an engine enables
+- **`VK_EXT_descriptor_buffer` sync scope:** when an engine enables
   `VK_EXT_descriptor_buffer`, GPU shader reads through descriptor buffers are not
-  enumerated per command, so submit waits and busy serials conservatively cover
-  all live sparse resources. Workaround for D3D12 apps that want tighter
-  per-resource tracking: `VKD3D_CONFIG=no_descriptor_buffer`.
+  enumerated per command; pipeline/event barriers still provide LRU signal, and
+  submits whose command buffers actually call `vkCmdBindDescriptorBuffersEXT`
+  conservatively synchronize all live sparse resources. Workaround for D3D12
+  apps that want tighter per-resource tracking: `VKD3D_CONFIG=no_descriptor_buffer`.
+- **Games with strict minimum-VRAM startup checks:** by default the layer
+  reports real physical VRAM. Pass `--report-vram-mb auto` (or an explicit MiB
+  value such as `--report-vram-mb 16384` / `VKPAGER_REPORT_VRAM_MB`) to advertise
+  virtual VRAM on the primary `DEVICE_LOCAL` heap and `heapBudget`.
 - **Vulkan 1.0 applications (`vkcube`, `vkcubepp`):** `sparse` mode requires
   Vulkan 1.1+ instance API (plus timeline semaphores); older apps gracefully
   fall back to `tier` mode.

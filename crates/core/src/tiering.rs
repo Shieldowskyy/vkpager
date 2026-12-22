@@ -260,6 +260,91 @@ impl Tiering {
         })
     }
 
+    /// Reverts a sequence of unexecuted moves in reverse order, restoring the
+    /// exact prior `(pool, page)` locations without losing pages.
+    ///
+    /// Moves whose allocation has already been freed are skipped because their
+    /// pages were already returned to the pools.
+    pub fn revert_moves(&mut self, moves: &[Move]) -> Result<(), Error> {
+        for m in moves.iter().rev() {
+            let cur = match self.table.get(m.alloc) {
+                Ok(a) => a
+                    .pages
+                    .get(m.page_index)
+                    .copied()
+                    .ok_or(Error::InvalidSplit)?,
+                Err(Error::UnknownAllocation) => continue,
+                Err(e) => return Err(e),
+            };
+            if cur != m.to {
+                return Err(Error::InvariantViolated("revert target mismatch"));
+            }
+            self.pool_mut(m.to.pool).release(m.to.page)?;
+            self.pool_mut(m.from.pool).alloc_exact(m.from.page)?;
+            self.table.get_mut(m.alloc)?.pages[m.page_index] = m.from;
+        }
+        Ok(())
+    }
+
+    /// Relocates non-pinned, non-protected VRAM pages from higher-index slabs
+    /// into lower-index free holes so upper slabs can drain and be reclaimed.
+    #[must_use]
+    pub fn compact_vram(&mut self, pages_per_slab: u32, max_moves: usize) -> Vec<Move> {
+        let mut moves = Vec::new();
+        if pages_per_slab == 0 || max_moves == 0 || self.vram.lowest_free().is_none() {
+            return moves;
+        }
+        let mut high_pages: Vec<(u32, AllocId, usize)> = Vec::new();
+        for (id, a) in self.table.iter() {
+            if a.class.is_pinned() || self.is_protected(a) {
+                continue;
+            }
+            for (idx, p) in a.pages.iter().enumerate() {
+                if p.pool == PoolId::Vram {
+                    high_pages.push((p.page, id, idx));
+                }
+            }
+        }
+        // Highest page indices first so upper slabs empty out completely.
+        high_pages.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (src_page, id, page_index) in high_pages {
+            if moves.len() >= max_moves {
+                break;
+            }
+            let Some(dst_page) = self.vram.lowest_free() else {
+                break;
+            };
+            if dst_page / pages_per_slab >= src_page / pages_per_slab {
+                break;
+            }
+            if self.vram.alloc_exact(dst_page).is_err() {
+                break;
+            }
+            if self.vram.release(src_page).is_err() {
+                let _ = self.vram.release(dst_page);
+                break;
+            }
+            let from = PageLoc {
+                pool: PoolId::Vram,
+                page: src_page,
+            };
+            let to = PageLoc {
+                pool: PoolId::Vram,
+                page: dst_page,
+            };
+            if let Ok(a) = self.table.get_mut(id) {
+                a.pages[page_index] = to;
+                moves.push(Move {
+                    alloc: id,
+                    page_index,
+                    from,
+                    to,
+                });
+            }
+        }
+        moves
+    }
+
     /// Trims VRAM back toward the low watermark when above the high watermark
     /// (for example after a dynamic budget shrink), then promotes host pages of
     /// allocations used in the current submit up to the high watermark.

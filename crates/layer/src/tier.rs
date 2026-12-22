@@ -39,9 +39,11 @@ pub enum Admission {
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     /// `DEVICE_LOCAL` without `HOST_VISIBLE`: the types we may spill from.
-    PureDeviceLocal {
-        heap: u32,
-    },
+    PureDeviceLocal { heap: u32 },
+    /// `DEVICE_LOCAL | HOST_VISIBLE` sharing a heap with a pure `DEVICE_LOCAL`
+    /// type (Resizable BAR). Accounted against VRAM and spillable to host RAM
+    /// when host-property compatible, but never virtualized as `vmem`.
+    RebarDeviceLocal { heap: u32, spillable: bool },
     Other,
 }
 
@@ -174,6 +176,7 @@ impl Tier {
             return None;
         }
         let fallback_type = pick_fallback(props)?;
+        let fallback_flags = props.memory_types[fallback_type as usize].property_flags;
         let ram = ram_bytes?;
         let mut kinds = Vec::new();
         let mut mask = 0u32;
@@ -203,6 +206,25 @@ impl Tier {
         }
         if mask == 0 {
             return None;
+        }
+        // Second pass: recognize Resizable BAR types (`DEVICE_LOCAL | HOST_VISIBLE`
+        // sharing the main VRAM heap with pure `DEVICE_LOCAL`) so dynamic/upload
+        // buffers are accounted against VRAM and spill cleanly on pressure/OOM.
+        let rebar_flags =
+            vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE;
+        for (i, kind) in kinds.iter_mut().enumerate() {
+            if !matches!(*kind, Kind::Other) {
+                continue;
+            }
+            let t = props.memory_types[i];
+            if has(t.property_flags, rebar_flags) && vram.contains_key(&t.heap_index) {
+                let needs_cached = has(t.property_flags, vk::MemoryPropertyFlags::HOST_CACHED);
+                let fallback_cached = has(fallback_flags, vk::MemoryPropertyFlags::HOST_CACHED);
+                *kind = Kind::RebarDeviceLocal {
+                    heap: t.heap_index,
+                    spillable: !needs_cached || fallback_cached,
+                };
+            }
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let host_limit = (ram as f64 * cfg.host_fraction) as u64;
@@ -301,6 +323,15 @@ impl Tier {
         )
     }
 
+    /// Whether `memory_type` may legally be redirected to `fallback_type()`.
+    #[must_use]
+    pub fn is_spillable(&self, memory_type: u32) -> bool {
+        matches!(
+            self.kinds.get(memory_type as usize),
+            Some(Kind::PureDeviceLocal { .. } | Kind::RebarDeviceLocal { spillable: true, .. })
+        )
+    }
+
     /// Total VRAM limit across all device-local heaps, in bytes.
     #[must_use]
     pub fn vram_limit_bytes(&self) -> u64 {
@@ -318,8 +349,10 @@ impl Tier {
     /// `redirectable` is false for allocations that must stay as requested
     /// (dedicated, external, device-address, ...): those are still counted.
     pub fn admit(&self, memory_type: u32, size: u64, redirectable: bool) -> Admission {
-        let Some(&Kind::PureDeviceLocal { heap }) = self.kinds.get(memory_type as usize) else {
-            return Admission::Untracked;
+        let (heap, type_spillable) = match self.kinds.get(memory_type as usize) {
+            Some(&Kind::PureDeviceLocal { heap }) => (heap, true),
+            Some(&Kind::RebarDeviceLocal { heap, spillable }) => (heap, spillable),
+            _ => return Admission::Untracked,
         };
         self.maybe_refresh();
         let mut st = self.state.lock();
@@ -328,7 +361,8 @@ impl Tier {
         };
         // Once a resource shows it cannot live in the fallback type, spilling
         // ahead of an actual failure could break it, so only the budget is kept.
-        let preemptive = redirectable && !self.incompatible.load(Ordering::Relaxed);
+        let preemptive =
+            redirectable && type_spillable && !self.incompatible.load(Ordering::Relaxed);
         if !preemptive {
             budget.force_reserve(size);
             return Admission::Vram(heap);
@@ -474,6 +508,8 @@ mod tests {
             allow_apps: Vec::new(),
             deny_apps: Vec::new(),
             watchdog_ms: 2000,
+            migrate_mbps: 2048,
+            report_vram: crate::config::ReportVram::Off,
             trace_path: None,
         }
     }
@@ -597,5 +633,35 @@ mod tests {
         // Budget recovers to 1000 MiB -> limit grows back to 900 MiB.
         let grown = t.refresh_budgets(&c2, &[(1000 * MIB, 500 * MIB)], 0);
         assert_eq!(grown, Some(900 * MIB));
+    }
+
+    #[test]
+    fn rebar_type_sharing_vram_heap_is_accounted_and_spillable() {
+        let mut props = discrete_gpu();
+        // Put type 2 (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) on heap 0 (ReBAR).
+        props.memory_types[2].heap_index = 0;
+        // Add type 4 (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED) on heap 0.
+        props.memory_types[4] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED,
+            heap_index: 0,
+        };
+        props.memory_type_count = 5;
+
+        let t = Tier::plan(&cfg(0.5), &props, &[], Some(4000 * MIB)).unwrap();
+        assert!(t.is_pure_device_local(0));
+        assert!(!t.is_pure_device_local(2));
+        assert!(t.is_spillable(0));
+        assert!(t.is_spillable(2));
+        // Cached ReBAR cannot spill to uncached fallback type 1 without losing HOST_CACHED.
+        assert!(!t.is_spillable(4));
+
+        // ReBAR allocations consume the same VRAM budget as pure DEVICE_LOCAL.
+        assert_eq!(t.admit(2, 400 * MIB, true), Admission::Vram(0));
+        assert_eq!(t.admit(2, 200 * MIB, true), Admission::Spill(0));
+        // Cached ReBAR is still accounted against VRAM, never spilled.
+        assert_eq!(t.admit(4, 100 * MIB, true), Admission::Vram(0));
     }
 }

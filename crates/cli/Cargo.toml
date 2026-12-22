@@ -1,0 +1,11 @@
+[package]
+name = "vkpager"
+description = "Self-configuring launcher for the vkpager Vulkan memory-tiering layer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "vkpager"
+path = "src/main.rs"

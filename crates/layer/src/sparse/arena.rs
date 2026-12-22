@@ -21,14 +21,16 @@ pub struct SparseMemoryTypes {
     pub host_type: u32,
     /// Whether `sparse_buffers` remains enabled after memory-type probing.
     pub sparse_buffers: bool,
-    /// Whether `sparse_images` remains enabled after memory-type probing.
+    /// Whether `sparse_images` (2D) remains enabled after memory-type probing.
     pub sparse_images: bool,
+    /// Whether `sparse_images_3d` (3D) remains enabled after memory-type probing.
+    pub sparse_images_3d: bool,
     /// Optional host-visible+coherent memory type for the migration scratch buffer.
     pub scratch_type: Option<u32>,
 }
 
-/// Probes `memoryTypeBits` for sparse buffers and (optionally) sparse 2D optimal
-/// images, and selects compatible VRAM and host memory types.
+/// Probes `memoryTypeBits` for sparse buffers and (optionally) sparse 2D/3D
+/// optimal images, and selects compatible VRAM and host memory types.
 ///
 /// # Safety
 /// `device` and `fp` must be valid.
@@ -38,8 +40,9 @@ pub unsafe fn probe_memory_types(
     props: &vk::PhysicalDeviceMemoryProperties,
     want_buffers: bool,
     want_images: bool,
+    want_images_3d: bool,
 ) -> Option<SparseMemoryTypes> {
-    if !want_buffers && !want_images {
+    if !want_buffers && !want_images && !want_images_3d {
         return None;
     }
 
@@ -113,15 +116,62 @@ pub unsafe fn probe_memory_types(
                 img_bits = Some(req.memory_type_bits);
             } else {
                 log::info!(
-                    "sparse image alignment {} incompatible with 64 KiB pages; disabling sparse images",
+                    "sparse 2D image alignment {} incompatible with 64 KiB pages; disabling",
                     req.alignment
                 );
             }
         } else {
-            log::info!("sparse image probe failed: {res:?}; disabling sparse images");
+            log::info!("sparse 2D image probe failed: {res:?}; disabling sparse 2D images");
         }
     }
 
+    let mut img3d_bits = None;
+    if want_images_3d {
+        let info = vk::ImageCreateInfo::default()
+            .flags(vk::ImageCreateFlags::SPARSE_BINDING | vk::ImageCreateFlags::SPARSE_RESIDENCY)
+            .image_type(vk::ImageType::TYPE_3D)
+            .format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: 64,
+                height: 64,
+                depth: 64,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::SAMPLED
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let mut img = vk::Image::null();
+        // SAFETY: temporary probe image destroyed right below.
+        let res = unsafe { (fp.create_image)(device, &info, std::ptr::null(), &mut img) };
+        if res == vk::Result::SUCCESS {
+            let mut req = vk::MemoryRequirements::default();
+            // SAFETY: `img` is valid.
+            unsafe {
+                (fp.get_image_memory_requirements)(device, img, &mut req);
+                (fp.destroy_image)(device, img, std::ptr::null());
+            }
+            if req.alignment <= PAGE_SIZE && PAGE_SIZE % req.alignment == 0 {
+                img3d_bits = Some(req.memory_type_bits);
+            } else {
+                log::info!(
+                    "sparse 3D image alignment {} incompatible with 64 KiB pages; disabling",
+                    req.alignment
+                );
+            }
+        } else {
+            log::info!("sparse 3D image probe failed: {res:?}; disabling sparse 3D images");
+        }
+    }
+
+    let supports_3d = |vram_type: u32, host_type: u32| {
+        img3d_bits.is_some_and(|m| m & (1 << vram_type) != 0 && m & (1 << host_type) != 0)
+    };
     let scratch_type = pick_scratch_type(props);
     // Case A: common VRAM + host sparse memory types for both buffers and images.
     if let (Some(bmask), Some(imask)) = (buf_bits, img_bits) {
@@ -134,12 +184,13 @@ pub unsafe fn probe_memory_types(
                 host_type,
                 sparse_buffers: true,
                 sparse_images: true,
+                sparse_images_3d: supports_3d(vram_type, host_type),
                 scratch_type,
             });
         }
     }
 
-    // Case B: driver exposes host sparse binding for 2D optimal images only
+    // Case B: driver exposes host sparse binding for optimal images only
     // (e.g. NVIDIA proprietary driver: buf_bits=0x2, img_bits=0x3). Buffers use
     // non-sparse host-spill fallback instead.
     if let Some(imask) = img_bits {
@@ -147,7 +198,7 @@ pub unsafe fn probe_memory_types(
             (pick_vram_type(props, imask), pick_host_type(props, imask))
         {
             log::info!(
-                "driver exposes host sparse binding for 2D images only (buf_bits={:#x}, img_bits={imask:#x}); buffers use host-spill fallback",
+                "driver exposes host sparse binding for images only (buf_bits={:#x}, img_bits={imask:#x}); buffers use host-spill fallback",
                 buf_bits.unwrap_or(0)
             );
             return Some(SparseMemoryTypes {
@@ -155,12 +206,13 @@ pub unsafe fn probe_memory_types(
                 host_type,
                 sparse_buffers: false,
                 sparse_images: true,
+                sparse_images_3d: supports_3d(vram_type, host_type),
                 scratch_type,
             });
         }
     }
 
-    // Case C: sparse buffers only.
+    // Case C: sparse buffers only (plus 3D images if compatible with chosen types).
     if let Some(bmask) = buf_bits {
         if let (Some(vram_type), Some(host_type)) =
             (pick_vram_type(props, bmask), pick_host_type(props, bmask))
@@ -170,12 +222,29 @@ pub unsafe fn probe_memory_types(
                 host_type,
                 sparse_buffers: true,
                 sparse_images: false,
+                sparse_images_3d: supports_3d(vram_type, host_type),
                 scratch_type,
             });
         }
     }
 
-    // Case D: neither class has compatible VRAM + host sparse memory types.
+    // Case D: sparse 3D images only.
+    if let Some(mask3d) = img3d_bits {
+        if let (Some(vram_type), Some(host_type)) =
+            (pick_vram_type(props, mask3d), pick_host_type(props, mask3d))
+        {
+            return Some(SparseMemoryTypes {
+                vram_type,
+                host_type,
+                sparse_buffers: false,
+                sparse_images: false,
+                sparse_images_3d: true,
+                scratch_type,
+            });
+        }
+    }
+
+    // Case E: no class has compatible VRAM + host sparse memory types.
     None
 }
 
@@ -343,6 +412,52 @@ impl PoolSlabs {
         Ok((slab, offset))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn reclaim_empty_slabs(
+        &mut self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tiering: &vkpager_core::Tiering,
+        pool: PoolId,
+        target_max_slabs: usize,
+        cur_app: u64,
+        cur_mig: u64,
+    ) -> usize {
+        let mut live = self.slabs.iter().filter(|s| s.is_some()).count();
+        let mut freed = 0usize;
+        for idx in (0..self.slabs.len()).rev() {
+            if live <= target_max_slabs {
+                break;
+            }
+            if self.slabs[idx].is_none() {
+                continue;
+            }
+            let start = (idx as u32).saturating_mul(PAGES_PER_SLAB);
+            if !tiering.is_range_free(pool, start, PAGES_PER_SLAB) {
+                continue;
+            }
+            let gpu_idle = (start..start.saturating_add(PAGES_PER_SLAB)).all(|p| {
+                let b = self.busy_of(p);
+                b.app_serial <= cur_app && b.mig_serial <= cur_mig
+            });
+            if !gpu_idle {
+                continue;
+            }
+            if let Some(slab) = self.slabs[idx].take() {
+                // SAFETY: all pages in this slab are unmapped and idle on GPU.
+                unsafe {
+                    if let Some(buf) = slab.copy_buffer {
+                        (fp.destroy_buffer)(device, buf, std::ptr::null());
+                    }
+                    (fp.free_memory)(device, slab.memory, std::ptr::null());
+                }
+                live -= 1;
+                freed += 1;
+            }
+        }
+        freed
+    }
+
     unsafe fn destroy(&mut self, device: vk::Device, fp: &ash::DeviceFnV1_0) {
         for slab in self.slabs.drain(..).flatten() {
             // SAFETY: device is idle during teardown.
@@ -487,6 +602,12 @@ impl SlabArena {
         self.vram.slabs.iter().filter(|s| s.is_some()).count() as u64 * SLAB_SIZE
     }
 
+    /// Total bytes backed by allocated host-RAM slabs.
+    #[must_use]
+    pub fn host_allocated_bytes(&self) -> u64 {
+        self.host.slabs.iter().filter(|s| s.is_some()).count() as u64 * SLAB_SIZE
+    }
+
     /// Frees upper empty VRAM slabs whose pages are free in `tiering` and no
     /// longer referenced by pending GPU work. Returns how many slabs were freed.
     ///
@@ -501,39 +622,46 @@ impl SlabArena {
         cur_app: u64,
         cur_mig: u64,
     ) -> usize {
-        let mut live = self.vram.slabs.iter().filter(|s| s.is_some()).count();
-        let mut freed = 0usize;
-        for idx in (0..self.vram.slabs.len()).rev() {
-            if live <= target_max_slabs {
-                break;
-            }
-            if self.vram.slabs[idx].is_none() {
-                continue;
-            }
-            let start = (idx as u32).saturating_mul(PAGES_PER_SLAB);
-            if !tiering.is_range_free(PoolId::Vram, start, PAGES_PER_SLAB) {
-                continue;
-            }
-            let gpu_idle = (start..start.saturating_add(PAGES_PER_SLAB)).all(|p| {
-                let b = self.vram.busy_of(p);
-                b.app_serial <= cur_app && b.mig_serial <= cur_mig
-            });
-            if !gpu_idle {
-                continue;
-            }
-            if let Some(slab) = self.vram.slabs[idx].take() {
-                // SAFETY: all pages in this slab are unmapped and idle on GPU.
-                unsafe {
-                    if let Some(buf) = slab.copy_buffer {
-                        (fp.destroy_buffer)(device, buf, std::ptr::null());
-                    }
-                    (fp.free_memory)(device, slab.memory, std::ptr::null());
-                }
-                live -= 1;
-                freed += 1;
-            }
+        // SAFETY: forwarded to PoolSlabs::reclaim_empty_slabs.
+        unsafe {
+            self.vram.reclaim_empty_slabs(
+                device,
+                fp,
+                tiering,
+                PoolId::Vram,
+                target_max_slabs,
+                cur_app,
+                cur_mig,
+            )
         }
-        freed
+    }
+
+    /// Frees upper empty host-RAM slabs whose pages are free in `tiering` and no
+    /// longer referenced by pending GPU work. Returns how many slabs were freed.
+    ///
+    /// # Safety
+    /// `device` and `fp` must be valid.
+    pub unsafe fn reclaim_empty_host_slabs(
+        &mut self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tiering: &vkpager_core::Tiering,
+        target_max_slabs: usize,
+        cur_app: u64,
+        cur_mig: u64,
+    ) -> usize {
+        // SAFETY: forwarded to PoolSlabs::reclaim_empty_slabs.
+        unsafe {
+            self.host.reclaim_empty_slabs(
+                device,
+                fp,
+                tiering,
+                PoolId::Host,
+                target_max_slabs,
+                cur_app,
+                cur_mig,
+            )
+        }
     }
 
     /// Destroys all slab buffers and memories.

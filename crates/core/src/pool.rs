@@ -114,6 +114,29 @@ impl PagePool {
         self.allocated.get(page as usize).copied().unwrap_or(false)
     }
 
+    /// Lowest recycled page index, if any free hole exists below the high-water mark.
+    #[must_use]
+    pub fn lowest_free(&self) -> Option<u32> {
+        self.recycled.first().copied()
+    }
+
+    /// Acquires a specific currently-free `page` index (used for rollback and compaction).
+    ///
+    /// Ignores `limit` so rollback and intra-pool compaction remain consistent even
+    /// after a dynamic budget shrink.
+    pub fn alloc_exact(&mut self, page: u32) -> Result<(), Error> {
+        let Some(slot) = self.allocated.get_mut(page as usize) else {
+            return Err(Error::InvariantViolated("exact page index out of bounds"));
+        };
+        if *slot {
+            return Err(Error::InvariantViolated("exact page already allocated"));
+        }
+        self.recycled.remove(&page);
+        *slot = true;
+        self.used += 1;
+        Ok(())
+    }
+
     /// Whether every page in `start..start.saturating_add(count)` is free.
     #[must_use]
     pub fn is_range_free(&self, start: u32, count: u32) -> bool {

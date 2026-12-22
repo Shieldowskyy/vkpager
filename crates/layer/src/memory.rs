@@ -431,6 +431,7 @@ unsafe fn tiered_allocate(
             // Spilling after a real failure can only help: the app would fail anyway.
             if result == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
                 && redirectable
+                && tier.is_spillable(memory_type)
                 && unsafe { spill(tier, info, forward, out) }
             {
                 return vk::Result::SUCCESS;
@@ -547,6 +548,15 @@ pub unsafe extern "system" fn get_device_queue(
     }
     // SAFETY: forwarding application arguments unchanged.
     unsafe { (data.fp.get_device_queue)(device, queue_family_index, queue_index, p_queue) };
+    if !p_queue.is_null() {
+        if let Some(sparse) = &data.sparse {
+            // SAFETY: driver just wrote `*p_queue`.
+            let q = unsafe { *p_queue };
+            if q != vk::Queue::null() {
+                guard((), || sparse.register_app_queue(q, queue_family_index));
+            }
+        }
+    }
 }
 
 /// Hook for `vkGetDeviceQueue2` that hides layer-owned private queues.
@@ -586,6 +596,15 @@ pub unsafe extern "system" fn get_device_queue2(
     }
     // SAFETY: forwarding application arguments unchanged.
     unsafe { next(device, info, p_queue) };
+    if !info.is_null() && !p_queue.is_null() {
+        if let Some(sparse) = &data.sparse {
+            // SAFETY: `info` is valid and driver just wrote `*p_queue`.
+            let (family, q) = unsafe { ((*info).queue_family_index, *p_queue) };
+            if q != vk::Queue::null() {
+                guard((), || sparse.register_app_queue(q, family));
+            }
+        }
+    }
 }
 
 /// Hook for `vkDeviceWaitIdle` that serializes against layer-owned queues.
@@ -750,8 +769,8 @@ pub unsafe extern "system" fn set_device_memory_priority(
             return;
         };
         if let Some(sparse) = &data.sparse {
-            if let Some(real_opt) = sparse.real_backing_of(memory) {
-                if let Some(real) = real_opt {
+            if let Some(reals) = sparse.all_real_backings_of(memory) {
+                for real in reals {
                     // SAFETY: forwarding materialized driver backing handle.
                     unsafe { next(device, real, priority) };
                 }

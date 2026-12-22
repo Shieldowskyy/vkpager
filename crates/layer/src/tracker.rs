@@ -61,10 +61,46 @@ struct MemInfo {
     announced: bool,
 }
 
+/// One subresource layout (and optional queue-family ownership) transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutTransition {
+    /// Raw `VkImage` handle.
+    pub image: u64,
+    /// First affected mip level.
+    pub base_mip: u32,
+    /// Number of mip levels (`u32::MAX` = `VK_REMAINING_MIP_LEVELS`).
+    pub level_count: u32,
+    /// First affected array layer.
+    pub base_layer: u32,
+    /// Number of array layers (`u32::MAX` = `VK_REMAINING_ARRAY_LAYERS`).
+    pub layer_count: u32,
+    /// Raw destination `VkImageLayout`.
+    pub new_layout: i32,
+    /// Raw `dstQueueFamilyIndex` (`u32::MAX` = `VK_QUEUE_FAMILY_IGNORED`).
+    pub dst_queue_family: u32,
+}
+
+/// Subresource range of a `VkImageView`, used to apply render-pass `finalLayout` transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageViewRange {
+    /// Raw `VkImage` handle.
+    pub image: u64,
+    /// First mip level.
+    pub base_mip: u32,
+    /// Number of mip levels (`u32::MAX` = `VK_REMAINING_MIP_LEVELS`).
+    pub level_count: u32,
+    /// First array layer.
+    pub base_layer: u32,
+    /// Number of array layers (`u32::MAX` = `VK_REMAINING_ARRAY_LAYERS`).
+    pub layer_count: u32,
+}
+
 #[derive(Default)]
 struct CmdRec {
     refs: Vec<Ref>,
-    image_layouts: Vec<(u64, i32)>,
+    image_layouts: Vec<LayoutTransition>,
+    pending_pass_layouts: Vec<LayoutTransition>,
+    uses_descriptor_buffer: bool,
 }
 
 #[derive(Default)]
@@ -96,8 +132,10 @@ pub struct SubmitAccess {
     pub buffers: Vec<u64>,
     /// Referenced `VkImage` handles, sorted and deduplicated.
     pub images: Vec<u64>,
-    /// Ordered `(image, new_layout)` transitions recorded in the submit.
-    pub image_layouts: Vec<(u64, i32)>,
+    /// Ordered subresource layout and queue-family transitions recorded in the submit.
+    pub image_layouts: Vec<LayoutTransition>,
+    /// True if any command buffer in this submit bound a descriptor buffer.
+    pub uses_descriptor_buffer: bool,
 }
 
 /// Point-in-time view of one memory object.
@@ -160,7 +198,9 @@ pub struct Tracker {
     buffers: RwLock<HashMap<u64, Res>>,
     images: RwLock<HashMap<u64, Res>>,
     views: RwLock<HashMap<u64, Ref>>,
+    image_view_ranges: RwLock<HashMap<u64, ImageViewRange>>,
     framebuffers: RwLock<HashMap<u64, Vec<u64>>>,
+    render_passes: RwLock<HashMap<u64, Vec<i32>>>,
     sets: RwLock<HashMap<u64, Mutex<SetRec>>>,
     pool_sets: Mutex<HashMap<u64, Vec<u64>>>,
     templates: RwLock<HashMap<u64, Vec<TemplateEntry>>>,
@@ -287,9 +327,20 @@ impl Tracker {
         self.views.write().insert(view, target);
     }
 
+    /// Registers an image view's subresource range for render-pass layout tracking.
+    pub fn create_image_view_range(&self, view: u64, range: ImageViewRange) {
+        self.image_view_ranges.write().insert(view, range);
+    }
+
+    /// Returns the subresource range of an image view, if known.
+    pub fn image_view_range(&self, view: u64) -> Option<ImageViewRange> {
+        self.image_view_ranges.read().get(&view).copied()
+    }
+
     /// Forgets a view.
     pub fn destroy_view(&self, view: u64) {
         self.views.write().remove(&view);
+        self.image_view_ranges.write().remove(&view);
     }
 
     /// Registers a framebuffer's attachment views.
@@ -307,6 +358,25 @@ impl Tracker {
         self.framebuffers
             .read()
             .get(&fb)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Registers a render pass's per-attachment `finalLayout` raw values.
+    pub fn create_render_pass(&self, pass: u64, final_layouts: Vec<i32>) {
+        self.render_passes.write().insert(pass, final_layouts);
+    }
+
+    /// Forgets a render pass.
+    pub fn destroy_render_pass(&self, pass: u64) {
+        self.render_passes.write().remove(&pass);
+    }
+
+    /// Per-attachment `finalLayout` raw values of a render pass, if known.
+    pub fn render_pass_final_layouts(&self, pass: u64) -> Vec<i32> {
+        self.render_passes
+            .read()
+            .get(&pass)
             .cloned()
             .unwrap_or_default()
     }
@@ -440,6 +510,8 @@ impl Tracker {
             let mut rec = rec.lock();
             rec.refs.clear();
             rec.image_layouts.clear();
+            rec.pending_pass_layouts.clear();
+            rec.uses_descriptor_buffer = false;
         }
     }
 
@@ -467,17 +539,50 @@ impl Tracker {
         }
     }
 
-    /// Records a layout transition of `image` to `new_layout` inside `cmd`.
-    /// `VK_IMAGE_LAYOUT_UNDEFINED` (0) is ignored.
-    pub fn cmd_image_layout(&self, cmd: u64, image: u64, new_layout: i32) {
-        if image == 0 || new_layout == 0 {
+    /// Marks `cmd` as having bound a `VK_EXT_descriptor_buffer`.
+    pub fn cmd_uses_descriptor_buffer(&self, cmd: u64) {
+        if let Some(rec) = self.cmds.read().get(&cmd) {
+            rec.lock().uses_descriptor_buffer = true;
+        }
+    }
+
+    /// Records a subresource layout / queue-family transition inside `cmd`.
+    /// Pure `VK_IMAGE_LAYOUT_UNDEFINED` (0) transitions with ignored queue
+    /// family are ignored.
+    pub fn cmd_image_layout(&self, cmd: u64, transition: LayoutTransition) {
+        if transition.image == 0
+            || (transition.new_layout == 0 && transition.dst_queue_family == u32::MAX)
+        {
             return;
         }
         if let Some(rec) = self.cmds.read().get(&cmd) {
             let mut rec = rec.lock();
-            let entry = (image, new_layout);
-            if rec.image_layouts.last() != Some(&entry) {
-                rec.image_layouts.push(entry);
+            if rec.image_layouts.last() != Some(&transition) {
+                rec.image_layouts.push(transition);
+            }
+        }
+    }
+
+    /// Stashes the `finalLayout` transitions for the active render pass in `cmd`;
+    /// they are flushed in order when `vkCmdEndRenderPass(2)` is recorded.
+    pub fn cmd_begin_pass_layouts(&self, cmd: u64, transitions: Vec<LayoutTransition>) {
+        if let Some(rec) = self.cmds.read().get(&cmd) {
+            rec.lock().pending_pass_layouts = transitions;
+        }
+    }
+
+    /// Flushes stashed render-pass `finalLayout` transitions at `vkCmdEndRenderPass(2)`.
+    pub fn cmd_end_pass_layouts(&self, cmd: u64) {
+        if let Some(rec) = self.cmds.read().get(&cmd) {
+            let mut rec = rec.lock();
+            let pending = std::mem::take(&mut rec.pending_pass_layouts);
+            for tr in pending {
+                if tr.image == 0 || (tr.new_layout == 0 && tr.dst_queue_family == u32::MAX) {
+                    continue;
+                }
+                if rec.image_layouts.last() != Some(&tr) {
+                    rec.image_layouts.push(tr);
+                }
             }
         }
     }
@@ -492,6 +597,7 @@ impl Tracker {
         let mut buffers = HashSet::new();
         let mut images = HashSet::new();
         let mut image_layouts = Vec::new();
+        let mut uses_descriptor_buffer = false;
         let mut visited = HashSet::new();
         for &c in cmds {
             self.collect_cmd(
@@ -500,6 +606,7 @@ impl Tracker {
                 &mut buffers,
                 &mut images,
                 &mut image_layouts,
+                &mut uses_descriptor_buffer,
                 &mut visited,
                 0,
             );
@@ -534,6 +641,7 @@ impl Tracker {
             buffers,
             images,
             image_layouts,
+            uses_descriptor_buffer,
         }
     }
 
@@ -544,23 +652,40 @@ impl Tracker {
         mems: &mut HashSet<u64>,
         buffers: &mut HashSet<u64>,
         images: &mut HashSet<u64>,
-        image_layouts: &mut Vec<(u64, i32)>,
+        image_layouts: &mut Vec<LayoutTransition>,
+        uses_descriptor_buffer: &mut bool,
         seen: &mut HashSet<Ref>,
         depth: usize,
     ) {
         if depth > MAX_SECONDARY_DEPTH {
             return;
         }
-        let (refs, layouts) = match self.cmds.read().get(&cmd) {
+        let (refs, layouts, used_db) = match self.cmds.read().get(&cmd) {
             Some(rec) => {
                 let rec = rec.lock();
-                (rec.refs.clone(), rec.image_layouts.clone())
+                (
+                    rec.refs.clone(),
+                    rec.image_layouts.clone(),
+                    rec.uses_descriptor_buffer,
+                )
             }
             None => return,
         };
+        if used_db {
+            *uses_descriptor_buffer = true;
+        }
         image_layouts.extend(layouts);
         for r in refs {
-            self.resolve(r, mems, buffers, images, image_layouts, seen, depth);
+            self.resolve(
+                r,
+                mems,
+                buffers,
+                images,
+                image_layouts,
+                uses_descriptor_buffer,
+                seen,
+                depth,
+            );
         }
     }
 
@@ -571,7 +696,8 @@ impl Tracker {
         mems: &mut HashSet<u64>,
         buffers: &mut HashSet<u64>,
         images: &mut HashSet<u64>,
-        image_layouts: &mut Vec<(u64, i32)>,
+        image_layouts: &mut Vec<LayoutTransition>,
+        uses_descriptor_buffer: &mut bool,
         seen: &mut HashSet<Ref>,
         depth: usize,
     ) {
@@ -590,7 +716,16 @@ impl Tracker {
             Ref::ImageView(v) | Ref::BufferView(v) => {
                 let target = self.views.read().get(&v).copied();
                 if let Some(t) = target {
-                    self.resolve(t, mems, buffers, images, image_layouts, seen, depth);
+                    self.resolve(
+                        t,
+                        mems,
+                        buffers,
+                        images,
+                        image_layouts,
+                        uses_descriptor_buffer,
+                        seen,
+                        depth,
+                    );
                 }
             }
             Ref::Set(s) => {
@@ -599,11 +734,29 @@ impl Tracker {
                     None => return,
                 };
                 for c in contents {
-                    self.resolve(c, mems, buffers, images, image_layouts, seen, depth);
+                    self.resolve(
+                        c,
+                        mems,
+                        buffers,
+                        images,
+                        image_layouts,
+                        uses_descriptor_buffer,
+                        seen,
+                        depth,
+                    );
                 }
             }
             Ref::Secondary(c) => {
-                self.collect_cmd(c, mems, buffers, images, image_layouts, seen, depth + 1);
+                self.collect_cmd(
+                    c,
+                    mems,
+                    buffers,
+                    images,
+                    image_layouts,
+                    uses_descriptor_buffer,
+                    seen,
+                    depth + 1,
+                );
             }
         }
     }
@@ -810,19 +963,89 @@ mod tests {
         t.alloc_cmds(1, &[70, 71]);
         t.cmd_ref(70, Ref::Buffer(10));
         t.cmd_ref(70, Ref::Buffer(10));
-        t.cmd_image_layout(70, 20, 0); // UNDEFINED ignored
-        t.cmd_image_layout(70, 20, 7); // TRANSFER_DST_OPTIMAL
+        let tr = |mip, levels, layout| LayoutTransition {
+            image: 20,
+            base_mip: mip,
+            level_count: levels,
+            base_layer: 0,
+            layer_count: 1,
+            new_layout: layout,
+            dst_queue_family: u32::MAX,
+        };
+        t.cmd_image_layout(70, tr(0, 1, 0)); // UNDEFINED ignored
+        let t1 = tr(0, 1, 7); // TRANSFER_DST_OPTIMAL on mip 0
+        let t2 = tr(1, 2, 5); // SHADER_READ_ONLY_OPTIMAL on mips 1..3
+        t.cmd_image_layout(70, t1);
         t.cmd_ref(71, Ref::Image(20));
-        t.cmd_image_layout(71, 20, 5); // SHADER_READ_ONLY_OPTIMAL
+        t.cmd_image_layout(71, t2);
         t.cmd_ref(70, Ref::Secondary(71));
         let a = t.submit(&[70]);
         assert_eq!(a.buffers, vec![10]);
         assert_eq!(a.images, vec![20]);
-        assert_eq!(a.image_layouts, vec![(20, 7), (20, 5)]);
+        assert_eq!(a.image_layouts, vec![t1, t2]);
         t.reset_cmd(70);
         let b = t.submit(&[70]);
         assert!(b.buffers.is_empty());
         assert!(b.images.is_empty());
         assert!(b.image_layouts.is_empty());
+        assert!(!b.uses_descriptor_buffer);
+    }
+
+    #[test]
+    fn descriptor_buffer_flag_propagates_across_secondaries_and_resets() {
+        let t = Tracker::default();
+        t.alloc_cmds(1, &[70, 71]);
+        assert!(!t.submit(&[70]).uses_descriptor_buffer);
+        t.cmd_uses_descriptor_buffer(71);
+        t.cmd_ref(70, Ref::Secondary(71));
+        assert!(t.submit(&[70]).uses_descriptor_buffer);
+        t.reset_cmd(71);
+        assert!(!t.submit(&[70]).uses_descriptor_buffer);
+    }
+
+    #[test]
+    fn render_pass_final_layouts_flush_on_end_pass() {
+        let t = Tracker::default();
+        t.create_render_pass(5, vec![5, 0]);
+        assert_eq!(t.render_pass_final_layouts(5), vec![5, 0]);
+        t.create_image_view_range(
+            30,
+            ImageViewRange {
+                image: 20,
+                base_mip: 1,
+                level_count: 1,
+                base_layer: 2,
+                layer_count: 1,
+            },
+        );
+        let range = t.image_view_range(30).unwrap();
+        let tr_mid = LayoutTransition {
+            image: 20,
+            base_mip: 1,
+            level_count: 1,
+            base_layer: 2,
+            layer_count: 1,
+            new_layout: 2, // COLOR_ATTACHMENT_OPTIMAL
+            dst_queue_family: u32::MAX,
+        };
+        let tr_final = LayoutTransition {
+            image: range.image,
+            base_mip: range.base_mip,
+            level_count: range.level_count,
+            base_layer: range.base_layer,
+            layer_count: range.layer_count,
+            new_layout: 5, // SHADER_READ_ONLY_OPTIMAL
+            dst_queue_family: u32::MAX,
+        };
+        t.alloc_cmds(1, &[70]);
+        t.cmd_begin_pass_layouts(70, vec![tr_final]);
+        t.cmd_image_layout(70, tr_mid);
+        t.cmd_end_pass_layouts(70);
+        let a = t.submit(&[70]);
+        assert_eq!(a.image_layouts, vec![tr_mid, tr_final]);
+        t.destroy_view(30);
+        assert!(t.image_view_range(30).is_none());
+        t.destroy_render_pass(5);
+        assert!(t.render_pass_final_layouts(5).is_empty());
     }
 }

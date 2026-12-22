@@ -15,7 +15,9 @@ impl Log for StderrLogger {
         eprintln!("[vkpager {}] {}", record.level(), record.args());
     }
 
-    fn flush(&self) {}
+    fn flush(&self) {
+        let _ = std::io::Write::flush(&mut std::io::stderr());
+    }
 }
 
 static LOGGER: StderrLogger = StderrLogger;
@@ -23,11 +25,13 @@ static INIT: Once = Once::new();
 
 /// Parses a `VKPAGER_LOG` value; unknown values fall back to `warn`.
 pub fn parse_level(value: Option<&str>) -> LevelFilter {
-    match value {
-        Some("error") => LevelFilter::Error,
-        Some("info") => LevelFilter::Info,
-        Some("debug") => LevelFilter::Debug,
-        Some("trace") => LevelFilter::Trace,
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") => LevelFilter::Off,
+        Some(v) if v.eq_ignore_ascii_case("error") => LevelFilter::Error,
+        Some(v) if v.eq_ignore_ascii_case("warn") => LevelFilter::Warn,
+        Some(v) if v.eq_ignore_ascii_case("info") => LevelFilter::Info,
+        Some(v) if v.eq_ignore_ascii_case("debug") => LevelFilter::Debug,
+        Some(v) if v.eq_ignore_ascii_case("trace") => LevelFilter::Trace,
         _ => LevelFilter::Warn,
     }
 }
@@ -48,6 +52,11 @@ mod tests {
 
     #[test]
     fn parses_levels() {
+        assert_eq!(parse_level(Some("off")), LevelFilter::Off);
+        assert_eq!(parse_level(Some("ERROR")), LevelFilter::Error);
+        assert_eq!(parse_level(Some("warn")), LevelFilter::Warn);
+        assert_eq!(parse_level(Some(" Info ")), LevelFilter::Info);
+        assert_eq!(parse_level(Some("debug")), LevelFilter::Debug);
         assert_eq!(parse_level(Some("trace")), LevelFilter::Trace);
         assert_eq!(parse_level(Some("bogus")), LevelFilter::Warn);
         assert_eq!(parse_level(None), LevelFilter::Warn);

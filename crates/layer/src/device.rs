@@ -107,7 +107,7 @@ unsafe fn try_create(
         return Ok(result);
     }
     // SAFETY: creation succeeded, so `*out` is a valid device.
-    unsafe {
+    let mode_label = unsafe {
         let handle = *out;
         // Resolve through the device link: the instance-level lookup of
         // vkGetDeviceProcAddr is not reliable from inside a layer.
@@ -155,6 +155,13 @@ unsafe fn try_create(
         let track = tier
             .as_ref()
             .map(|_| crate::track::Track::new(trace_file.as_deref()));
+        let mode_label = if sparse.is_some() {
+            "sparse"
+        } else if tier.is_some() {
+            "tier"
+        } else {
+            "pass-through"
+        };
         registry::insert_device(
             device_key,
             DeviceData {
@@ -167,8 +174,9 @@ unsafe fn try_create(
                 next_get_device_proc_addr: next_gdpa,
             },
         );
-    }
-    log::info!("device created (pass-through)");
+        mode_label
+    };
+    log::info!("device created (mode={mode_label})");
     Ok(result)
 }
 

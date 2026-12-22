@@ -20,6 +20,9 @@ fn hooked(name: &CStr) -> vk::PFN_vkVoidFunction {
         b"vkDestroyInstance" => void_fn!(instance::destroy_instance),
         b"vkCreateDevice" => void_fn!(device::create_device),
         b"vkDestroyDevice" => void_fn!(device::destroy_device),
+        b"vkGetPhysicalDeviceMemoryProperties" => {
+            void_fn!(instance::get_physical_device_memory_properties)
+        }
         _ => None,
     }
 }
@@ -78,6 +81,15 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(
         // SAFETY: forwarding to the next layer.
         let downstream = unsafe { (data.next_get_instance_proc_addr)(instance, name) };
         if downstream.is_some() {
+            match cname.to_bytes() {
+                b"vkGetPhysicalDeviceMemoryProperties2" => {
+                    return void_fn!(instance::get_physical_device_memory_properties2);
+                }
+                b"vkGetPhysicalDeviceMemoryProperties2KHR" => {
+                    return void_fn!(instance::get_physical_device_memory_properties2_khr);
+                }
+                _ => {}
+            }
             // Wine/Proton and some engines resolve device commands through
             // vkGetInstanceProcAddr; intercept only when downstream supports them.
             if let Some(f) = crate::memory::instance_device_hook(cname.to_bytes()) {

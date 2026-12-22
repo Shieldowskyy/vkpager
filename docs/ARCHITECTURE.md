@@ -13,26 +13,38 @@ architectural choice.
   eviction with resource class ranks, pinned classes, and 85%/95% watermarks),
   `Budget`, `Clock`/`ManualClock`, and deterministic `TraceEvent` replay.
 - `crates/layer` (`vkpager-layer`): implicit Vulkan layer `cdylib`.
-  - **Loader negotiation & dispatch firewall** (`proc_addr.rs`, `instance.rs`,
-    `device.rs`, `registry.rs`, `ffi.rs`, `guard.rs`, `logging.rs`): exports
-    `vkNegotiateLoaderLayerInterfaceVersion` (interface v2), keys instance and
-    device tables by loader dispatch pointer, copies the parent `VkDevice`
-    dispatch pointer onto private queues/command buffers via
-    `ffi::init_child_dispatch`, resolves device pointers from the device link
-    (never relying on instance-level `vkGetDeviceProcAddr`), and wraps every
-    `extern "system"` entry point in `catch_unwind` (`guard` / `guard_opt`).
+  - **Loader negotiation, dispatch firewall & virtual VRAM reporting**
+    (`proc_addr.rs`, `instance.rs`, `device.rs`, `registry.rs`, `ffi.rs`,
+    `guard.rs`, `logging.rs`): exports `vkNegotiateLoaderLayerInterfaceVersion`
+    (interface v2), keys instance and device tables by loader dispatch pointer,
+    copies the parent `VkDevice` dispatch pointer onto private queues/command
+    buffers via `ffi::init_child_dispatch`, resolves device pointers from the
+    device link (never relying on instance-level `vkGetDeviceProcAddr`), wraps
+    every `extern "system"` entry point in `catch_unwind` (`guard` /
+    `guard_opt`), and optionally inflates the primary `DEVICE_LOCAL` heap size
+    and `VK_EXT_memory_budget::heapBudget` in
+    `vkGetPhysicalDeviceMemoryProperties(2)(KHR)` when `VKPAGER_REPORT_VRAM_MB`
+    is set (while internal layer queries go straight to `next_get_instance_proc_addr`
+    so physical budget accounting always sees real VRAM).
   - **Configuration & platform** (`config.rs`, `platform.rs`): parses
     environment variables (invalid values warn and fall back to defaults), reads
     total RAM, and extracts process names (including Wine/Proton `\` paths).
   - **Stage-1 allocation spilling** (`tier.rs`, `memory.rs`): reads
-    `VK_EXT_memory_budget`, accounts pure `DEVICE_LOCAL` allocations via
+    `VK_EXT_memory_budget`, accounts pure `DEVICE_LOCAL` and Resizable BAR
+    (`DEVICE_LOCAL | HOST_VISIBLE` sharing a VRAM heap) allocations via
     `core::Budget`, and redirects over-budget plain allocations (or
     post-`VK_ERROR_OUT_OF_DEVICE_MEMORY` failures) to a host-visible coherent
-    memory type on a non-device-local heap. Requirement queries are observed,
-    never rewritten; if any resource forbids the fallback type, pre-emptive
-    spilling switches off automatically.
+    memory type on a non-device-local heap when host-property compatible.
+    Requirement queries are observed, never rewritten; if any resource forbids
+    the fallback type, pre-emptive spilling switches off automatically.
   - **Usage tracking** (`tracker.rs`, `track.rs`), **sparse migration**
     (`sparse/`), and **safety nets** (`safety.rs`): detailed below.
+- `crates/cli` (`vkpager`): pure-`std` self-configuring launcher binary.
+  Locates `libvkpager_layer.so`, atomically writes `vkpager_layer.json` into
+  the user cache directory, configures `VK_ADD_IMPLICIT_LAYER_PATH`,
+  `VKPAGER_ENABLE=1`, `VKPAGER_MODE`, `VKPAGER_LOG`, and Steam/Proton
+  `PRESSURE_VESSEL_FILESYSTEMS_RO`, then `exec`s the target process with
+  inherited console stdout/stderr.
 - `crates/testapp` (`vkpager-testapp`): deterministic CPU simulator
   (`sim.rs`, `stats.rs`) and capped real-GPU harnesses (`gpu.rs` `gpu-probe`,
   `bench.rs` `gpu-bench`, `soak.rs` `gpu-soak`, `compat.rs` `gpu-compat`).
@@ -51,9 +63,14 @@ submitted command buffers, via buffers/images bound to them:
 - descriptor sets (writes, copies, update templates), push descriptors, and
   push-descriptor templates (incl. Vulkan 1.4 core and `KHR` aliases)
 - vertex/index/indirect buffers (incl. `vkCmdDraw*IndirectCount` core and `KHR`),
-  transfers (copy/blit/resolve/clear/fill/update, incl. 1.3 `*2` forms)
-- render pass framebuffers, imageless attachments, dynamic rendering attachments
-- secondary command buffers (up to depth 4); resets/frees drop references
+  transfers (copy/blit/resolve/clear/fill/update, incl. 1.3 `*2` forms), and
+  buffer/image pipeline/event barriers (providing LRU signal even under
+  bindless / `VK_EXT_descriptor_buffer` workloads)
+- render pass framebuffers, imageless attachments, implicit `VkRenderPass`
+  attachment `finalLayout` transitions (flushed on `vkCmdEndRenderPass(2)`),
+  and dynamic rendering attachments
+- secondary command buffers (up to depth 4); resets/frees drop references;
+  `vkCmdBindDescriptorBuffersEXT` usage is propagated per command buffer
 
 Class of a memory object = strongest class of any bound resource (never downgraded):
 pinned (BDA usage or address taken, external memory/DRM modifier, any non-trivial
@@ -76,35 +93,49 @@ In `VKPAGER_MODE=sparse`, `crates/layer/src/sparse/` layers asynchronous
 64 KiB page migration on top of `vkpager_core::Tiering`:
 
 - `caps.rs`: checks Vulkan 1.1+, `sparseBinding`, `sparseResidencyBuffer` /
-  `sparseResidencyImage2D`, and `timelineSemaphore` (1.2 core or
-  `VK_KHR_timeline_semaphore`). Picks private transfer and sparse-binding
-  queue slots (preferring a spare slot in the app's graphics/compute family
-  for transfers, and a dedicated `TRANSFER | SPARSE_BINDING` family for
-  `vkQueueBindSparse`), patches `vkCreateDevice` without altering caller
-  structs permanently, retries unmodified on failure (fail open), and hides
-  added queues in `vkGetDeviceQueue(2)`.
-- `arena.rs`: probes sparse buffer and sparse 2D `OPTIMAL` image
+  `sparseResidencyImage2D` / `sparseResidencyImage3D`, and `timelineSemaphore`
+  (1.2 core or `VK_KHR_timeline_semaphore`). Picks private transfer and
+  sparse-binding queue slots (preferring a spare slot in the app's
+  graphics/compute family for transfers, and a dedicated
+  `TRANSFER | SPARSE_BINDING` family for `vkQueueBindSparse`), patches
+  `vkCreateDevice` without altering caller structs permanently, retries
+  unmodified on failure (fail open), and hides added queues in
+  `vkGetDeviceQueue(2)`.
+- `arena.rs`: probes sparse buffer, sparse 2D, and sparse 3D `OPTIMAL` image
   `memoryTypeBits` independently. Allocates 16 MiB (256 × 64 KiB) slabs lazily
   for VRAM and host pools, plus pinned VRAM for opaque image mip tails. Tracks
   per-page GPU busy serials so recycled pages are never overwritten early.
 - `resource.rs`: eligibility rules for large buffers (excludes BDA and UBO)
-  and 2D `OPTIMAL` color images (excludes attachments, non-standard block
-  sizes, mip-tail-only images). Mints synthetic virtual `VkDeviceMemory`
-  handles (`0xFE56_4B50_...`) for pure `DEVICE_LOCAL` allocations; non-sparse
-  resources bound to a virtual handle lazily materialize real backing memory
-  (spilling buffers to host RAM when over budget).
+  and 2D/3D `OPTIMAL` color images (excludes attachments, non-standard block
+  sizes, mip-tail-only images, and `CONCURRENT` images whose family list omits
+  the migrator's transfer family). Mints synthetic virtual `VkDeviceMemory`
+  handles (`0xFE56_4B50_...`) for pure `DEVICE_LOCAL` allocations. Non-aliasing
+  non-sparse resources sharing a sub-allocator `vmem` get an exact-sized
+  `SubBacking` bound at offset 0 (freed on resource destroy) so large VMA/DXVK
+  chunks are never double-allocated; `VK_IMAGE_CREATE_ALIAS_BIT` images
+  materialize a shared full-size backing with `memoryTypeBits` validation.
 - `migrate.rs`: coordinates two timeline semaphores (`app_timeline` and
-  `mig_timeline`) with strict lock order (`engine` -> `submit_gate`; never
-  waits under a lock). Copies up to 16 pages per batch through a 1 MiB scratch
-  buffer (`cmd_pre` -> `vkQueueBindSparse` -> `cmd_post`), splitting chunks to
-  avoid intra-batch page-reuse hazards and deduplicating image subresource
-  layout barriers. A background `vkpager-migrate` thread consumes submit
-  notifications and calls `Tiering::rebalance(64)`.
+  `mig_timeline`) with strict lock order (`gpu_serial` -> `state` ->
+  `submit_gate`; never waits under `state`). `wrap_queue_submit(2)` injects
+  `mig_timeline` waits directly into each non-empty `VkSubmitInfo(2)` batch so
+  the driver enforces exact cross-queue memory visibility, and initial sparse
+  binds rely on GPU timeline waits instead of blocking the CPU. Tracks
+  per-`(mip, layer)` image layouts and `EXCLUSIVE` queue-family ownership
+  across `vkCmdPipelineBarrier(2)`, `vkCmdWaitEvents(2)`, and `VkRenderPass`
+  `finalLayout` transitions, deferring images currently owned by a foreign
+  queue family. Uses 4 pipelined ring slots of 4 MiB scratch (64 pages/batch,
+  256 pages = 16 MiB per rebalance), copies non-colliding buffer pages directly
+  `src -> dst` (staging only WAR-colliding buffer moves and optimal images
+  through scratch), paces steady-state throughput via `VKPAGER_MIGRATE_MBPS`
+  (bypassed during emergency eviction above `high_watermark`), rolls back
+  unexecuted `Tiering` moves on any failure via `Tiering::revert_moves`, and
+  wakes the `vkpager-migrate` worker on sparse touches and periodically on
+  quiet submits.
 
-On the NVIDIA proprietary driver (`620.85.02`), sparse 2D `OPTIMAL` images
+On the NVIDIA proprietary driver (`620.85.02`), sparse 2D/3D `OPTIMAL` images
 support both VRAM (`memoryTypes[1]`) and host RAM (`memoryTypes[0]`), while
 sparse buffers report VRAM only (`memoryTypeBits = 0x2`). The layer therefore
-pages 2D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
+pages 2D/3D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
 
 ## Policy tuning and safety nets (M7)
 
@@ -114,11 +145,14 @@ pages 2D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
   `min(fraction * avail, avail - headroom)` where `avail` subtracts only
   untracked in-process VRAM (`heapUsage - ourVramBytes`) to avoid self-usage
   feedback loops. A 4 MiB hysteresis prevents thrashing.
-- **Watermarks & slab reclamation**: `core::PagePool` recycles the lowest free
-  page index first (`BTreeSet`), packing live pages into lower 16 MiB slabs.
-  `Tiering::rebalance` drains VRAM from above `high_watermark` (95%) down to
-  `low_watermark` (85%) and caps promotions at `high_watermark`. Upper empty
-  VRAM slabs whose pages are GPU-idle are freed back to the driver.
+- **Watermarks, compaction & slab reclamation**: `core::PagePool` recycles the
+  lowest free page index first (`BTreeSet`), packing live pages into lower
+  16 MiB slabs. `Tiering::rebalance` drains VRAM from above `high_watermark`
+  (95%) down to `low_watermark` (85%) and caps promotions at `high_watermark`.
+  When VRAM slab footprint stays above target due to fragmentation,
+  `Tiering::compact_vram` packs upper-slab pages down into lower free holes.
+  Empty GPU-idle upper VRAM slabs and excess empty host slabs are freed back to
+  the driver unconditionally on worker ticks.
 - **App filter & kill switch (`safety.rs`)**: `VKPAGER_DISABLE=1|true`,
   `VKPAGER_DENY_APPS`, `VKPAGER_ALLOW_APPS`, and a built-in compositor deny
   list match executable basename, `argv[0]` (including Wine/Proton `\` paths),
@@ -150,6 +184,9 @@ pages 2D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
   `vkGetDeviceMemoryOpaqueCaptureAddress(KHR)`, push-descriptor templates, and
   KHR indirect-count aliases.
 - **`VK_EXT_descriptor_buffer` sync guard**: when an app enables
-  `VK_EXT_descriptor_buffer`, `wrap_queue_submit(2)` waits on and marks busy all
-  live sparse resources conservatively so `vkQueueBindSparse` cannot race with
-  bindless descriptor-buffer shader reads.
+  `VK_EXT_descriptor_buffer`, `track.rs` hooks `vkCmdBindDescriptorBuffersEXT`
+  per command buffer (propagated across secondaries) and also records buffer/image
+  references from pipeline/event barriers for LRU accuracy. Only submits that
+  actually bound a descriptor buffer apply the conservative all-resource GPU
+  wait and busy-serial mark, avoiding false stalls on pure transfer or
+  non-descriptor-buffer submits.

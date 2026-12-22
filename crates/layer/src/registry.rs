@@ -1,15 +1,21 @@
 //! Dispatch/object registry keyed by the loader dispatch pointer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use ash::vk;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
 /// Per-instance dispatch data.
 pub struct InstanceData {
     pub instance: ash::Instance,
     pub next_get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
+    /// Next-layer `vkGetPhysicalDeviceMemoryProperties2`, if available.
+    pub get_pd_mem_props2: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2>,
+    /// Next-layer `vkGetPhysicalDeviceMemoryProperties2KHR`, if available.
+    pub get_pd_mem_props2_khr: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2>,
+    /// Physical devices for which virtual VRAM reporting has already been logged.
+    pub logged_vram_spoof: Mutex<HashSet<u64>>,
     /// API version the application requested (1.0 when unspecified).
     pub api_version: u32,
     /// Application name from `VkApplicationInfo::pApplicationName`, if any.

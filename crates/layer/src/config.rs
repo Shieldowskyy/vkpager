@@ -29,6 +29,19 @@ impl Mode {
     }
 }
 
+/// Optional virtual VRAM size reported to applications via
+/// `vkGetPhysicalDeviceMemoryProperties(2)` and `VK_EXT_memory_budget`
+/// (`VKPAGER_REPORT_VRAM_MB`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportVram {
+    /// Report real hardware VRAM size and budget unchanged (default).
+    Off,
+    /// Report `real_vram + pinned_host_spill_pool` automatically.
+    Auto,
+    /// Report at least the specified size in MiB (never shrinks below real VRAM).
+    FixedMb(u64),
+}
+
 /// Parsed configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerConfig {
@@ -46,9 +59,9 @@ pub struct LayerConfig {
     pub vram_limit_mb: Option<u64>,
     /// Minimum resource size eligible for sparse creation, in KiB (`VKPAGER_SPARSE_MIN_KB`).
     pub sparse_min_kb: u64,
-    /// Low VRAM watermark percentage (`VKPAGER_LOW_WATERMARK`, default 95).
+    /// Low VRAM watermark percentage (`VKPAGER_LOW_WATERMARK`, default 85).
     pub low_watermark_pct: u8,
-    /// High VRAM watermark percentage (`VKPAGER_HIGH_WATERMARK`, default 100).
+    /// High VRAM watermark percentage (`VKPAGER_HIGH_WATERMARK`, default 95).
     pub high_watermark_pct: u8,
     /// Optional comma-separated allow-list of app/exe patterns (`VKPAGER_ALLOW_APPS`).
     pub allow_apps: Vec<String>,
@@ -56,6 +69,11 @@ pub struct LayerConfig {
     pub deny_apps: Vec<String>,
     /// Migration wait timeout in milliseconds (`VKPAGER_WATCHDOG_MS`, default 2000).
     pub watchdog_ms: u64,
+    /// Steady-state migration bandwidth cap in MiB/s
+    /// (`VKPAGER_MIGRATE_MBPS`, default 2048; 0 = unlimited).
+    pub migrate_mbps: u64,
+    /// Virtual VRAM size reported to applications (`VKPAGER_REPORT_VRAM_MB`).
+    pub report_vram: ReportVram,
     /// File that receives the per-submit access trace (`VKPAGER_TRACE`).
     pub trace_path: Option<String>,
 }
@@ -65,16 +83,18 @@ impl Default for LayerConfig {
         Self {
             disabled: false,
             mode: Mode::Passthrough,
-            vram_fraction: 1.0,
+            vram_fraction: 0.90,
             host_fraction: 0.20,
-            vram_headroom_mb: 512,
+            vram_headroom_mb: 256,
             vram_limit_mb: None,
-            sparse_min_kb: 1024,
-            low_watermark_pct: 95,
-            high_watermark_pct: 100,
+            sparse_min_kb: 256,
+            low_watermark_pct: 85,
+            high_watermark_pct: 95,
             allow_apps: Vec::new(),
             deny_apps: Vec::new(),
             watchdog_ms: 2000,
+            migrate_mbps: 2048,
+            report_vram: ReportVram::Off,
             trace_path: None,
         }
     }
@@ -188,6 +208,31 @@ impl LayerConfig {
                     d.watchdog_ms
                 }
             });
+        let migrate_mbps = get("VKPAGER_MIGRATE_MBPS").map_or(d.migrate_mbps, |raw| {
+            raw.parse().unwrap_or_else(|_| {
+                log::warn!(
+                    "ignoring invalid VKPAGER_MIGRATE_MBPS={raw:?}; using {}",
+                    d.migrate_mbps
+                );
+                d.migrate_mbps
+            })
+        });
+        let report_vram = get("VKPAGER_REPORT_VRAM_MB").map_or(d.report_vram, |raw| {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+                ReportVram::Off
+            } else if trimmed.eq_ignore_ascii_case("auto") {
+                ReportVram::Auto
+            } else {
+                match trimmed.parse::<u64>() {
+                    Ok(v) if v > 0 => ReportVram::FixedMb(v),
+                    _ => {
+                        log::warn!("ignoring invalid VKPAGER_REPORT_VRAM_MB={raw:?}; using off");
+                        ReportVram::Off
+                    }
+                }
+            }
+        });
         Self {
             disabled,
             mode,
@@ -209,6 +254,8 @@ impl LayerConfig {
             allow_apps: csv_list(get("VKPAGER_ALLOW_APPS")),
             deny_apps: csv_list(get("VKPAGER_DENY_APPS")),
             watchdog_ms,
+            migrate_mbps,
+            report_vram,
             trace_path: get("VKPAGER_TRACE").filter(|p| !p.is_empty()),
         }
     }
@@ -251,6 +298,8 @@ mod tests {
             ("VKPAGER_ALLOW_APPS", "vkcube, *.exe "),
             ("VKPAGER_DENY_APPS", "badapp"),
             ("VKPAGER_WATCHDOG_MS", "500"),
+            ("VKPAGER_MIGRATE_MBPS", "4096"),
+            ("VKPAGER_REPORT_VRAM_MB", "16384"),
         ]);
         assert!(!c.disabled);
         assert_eq!(c.mode, Mode::Sparse);
@@ -265,6 +314,8 @@ mod tests {
         assert_eq!(c.allow_apps, vec!["vkcube", "*.exe"]);
         assert_eq!(c.deny_apps, vec!["badapp"]);
         assert_eq!(c.watchdog_ms, 500);
+        assert_eq!(c.migrate_mbps, 4096);
+        assert_eq!(c.report_vram, ReportVram::FixedMb(16384));
     }
 
     #[test]
@@ -278,6 +329,8 @@ mod tests {
             ("VKPAGER_LOW_WATERMARK", "0"),
             ("VKPAGER_HIGH_WATERMARK", "200"),
             ("VKPAGER_WATCHDOG_MS", "1"),
+            ("VKPAGER_MIGRATE_MBPS", "nope"),
+            ("VKPAGER_REPORT_VRAM_MB", "bogus"),
         ]);
         assert_eq!(c, LayerConfig::default());
     }
@@ -290,7 +343,11 @@ mod tests {
         let w = cfg(&[
             ("VKPAGER_LOW_WATERMARK", "98"),
             ("VKPAGER_HIGH_WATERMARK", "80"),
+            ("VKPAGER_MIGRATE_MBPS", "0"),
+            ("VKPAGER_REPORT_VRAM_MB", "auto"),
         ]);
         assert_eq!((w.low_watermark_pct, w.high_watermark_pct), (80, 80));
+        assert_eq!(w.migrate_mbps, 0);
+        assert_eq!(w.report_vram, ReportVram::Auto);
     }
 }

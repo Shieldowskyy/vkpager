@@ -2,7 +2,7 @@
 //! and background worker thread.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
 use ash::vk;
@@ -11,16 +11,20 @@ use vkpager_core::{AllocId, Move, PageLoc, PoolId};
 
 use crate::ffi;
 use crate::memory::cast_fn;
+use crate::safety::Watchdog;
 use crate::sparse::arena::{SlabArena, PAGE_SIZE};
 use crate::sparse::caps::QueuePlan;
 use crate::sparse::resource::{ImageBlock, SparseKind, SparseResource};
+use crate::tracker::LayoutTransition;
 
-/// Maximum number of 64 KiB page moves per migration batch (scratch = 1 MiB).
-pub const MAX_BATCH_MOVES: usize = 16;
-/// Scratch buffer byte size (1 MiB).
+/// Maximum number of 64 KiB page moves per migration batch (scratch = 4 MiB).
+pub const MAX_BATCH_MOVES: usize = 64;
+/// Scratch buffer byte size per ring slot (4 MiB).
 const SCRATCH_SIZE: u64 = PAGE_SIZE * MAX_BATCH_MOVES as u64;
-/// Per-submit rebalance page-move budget.
-pub const REBALANCE_BUDGET: usize = 64;
+/// Number of pipelined command-buffer + scratch slots kept in flight.
+pub const RING_SLOTS: usize = 4;
+/// Per-submit rebalance page-move budget (16 MiB).
+pub const REBALANCE_BUDGET: usize = 256;
 
 /// Optional timeline semaphore functions (Vulkan 1.2 core or KHR extension).
 #[derive(Clone, Copy)]
@@ -67,8 +71,106 @@ pub struct ResourceSync {
     pub last_submitted_serial: u64,
     /// Latest `mig_timeline` serial that bound/migrated this resource.
     pub ready_mig_serial: u64,
-    /// Last known `VkImageLayout` (images only; 0 = UNDEFINED).
-    pub known_layout: i32,
+}
+
+/// Per-subresource layout and queue-family ownership state for a sparse image.
+#[derive(Debug, Clone)]
+pub struct ImageLayoutState {
+    mip_levels: u32,
+    array_layers: u32,
+    /// True when the image uses `VK_SHARING_MODE_EXCLUSIVE`.
+    pub exclusive: bool,
+    /// Queue family currently owning this `EXCLUSIVE` image, if known.
+    pub owner_queue_family: Option<u32>,
+    /// Flattened `[layer * mip_levels + mip]` raw `VkImageLayout` values.
+    subresources: Vec<i32>,
+}
+
+impl ImageLayoutState {
+    /// Initializes all `(mip, layer)` subresources to `VK_IMAGE_LAYOUT_UNDEFINED` (0).
+    #[must_use]
+    pub fn new(mip_levels: u32, array_layers: u32, exclusive: bool) -> Self {
+        let count = (mip_levels as usize).saturating_mul(array_layers as usize);
+        Self {
+            mip_levels,
+            array_layers,
+            exclusive,
+            owner_queue_family: None,
+            subresources: vec![vk::ImageLayout::UNDEFINED.as_raw(); count],
+        }
+    }
+
+    /// Applies one `LayoutTransition` to the matching `(mip, layer)` range and
+    /// updates `EXCLUSIVE` queue-family ownership.
+    pub fn apply_transition(
+        &mut self,
+        tr: &LayoutTransition,
+        submit_queue_family: Option<u32>,
+    ) {
+        if tr.new_layout != vk::ImageLayout::UNDEFINED.as_raw() {
+            let max_mips = self.mip_levels;
+            let max_layers = self.array_layers;
+            let mip_start = tr.base_mip.min(max_mips);
+            let mip_end = if tr.level_count == vk::REMAINING_MIP_LEVELS {
+                max_mips
+            } else {
+                mip_start.saturating_add(tr.level_count).min(max_mips)
+            };
+            let layer_start = tr.base_layer.min(max_layers);
+            let layer_end = if tr.layer_count == vk::REMAINING_ARRAY_LAYERS {
+                max_layers
+            } else {
+                layer_start.saturating_add(tr.layer_count).min(max_layers)
+            };
+            for layer in layer_start..layer_end {
+                let base = (layer as usize).saturating_mul(max_mips as usize);
+                for mip in mip_start..mip_end {
+                    if let Some(slot) = self.subresources.get_mut(base + mip as usize) {
+                        *slot = tr.new_layout;
+                    }
+                }
+            }
+        }
+        if self.exclusive {
+            if tr.dst_queue_family != vk::QUEUE_FAMILY_IGNORED {
+                self.owner_queue_family = Some(tr.dst_queue_family);
+            } else if self.owner_queue_family.is_none() {
+                self.owner_queue_family = submit_queue_family;
+            }
+        }
+    }
+
+    /// Queries the current raw `VkImageLayout` of `(mip, layer)`.
+    #[must_use]
+    pub fn layout_of(&self, mip: u32, layer: u32) -> i32 {
+        if mip >= self.mip_levels || layer >= self.array_layers {
+            return vk::ImageLayout::UNDEFINED.as_raw();
+        }
+        let idx = (layer as usize)
+            .saturating_mul(self.mip_levels as usize)
+            .saturating_add(mip as usize);
+        self.subresources
+            .get(idx)
+            .copied()
+            .unwrap_or(vk::ImageLayout::UNDEFINED.as_raw())
+    }
+
+    /// Whether any subresource has initialized data (`layout != UNDEFINED && != PREINITIALIZED`).
+    #[must_use]
+    pub fn has_copyable_subresources(&self) -> bool {
+        self.subresources.iter().any(|&l| is_copyable_layout(l))
+    }
+
+    /// Whether the migrator on `transfer_family` may legally run layout barriers
+    /// and copies on this image without violating `EXCLUSIVE` queue-family ownership.
+    #[must_use]
+    pub fn is_migratable_on(&self, transfer_family: u32) -> bool {
+        if !self.exclusive || !self.has_copyable_subresources() {
+            return true;
+        }
+        self.owner_queue_family
+            .map_or(true, |fam| fam == transfer_family)
+    }
 }
 
 /// Lock 2 state: serializes `vkQueueSubmit`, `vkQueueBindSparse`, and
@@ -82,10 +184,12 @@ pub struct SubmitGate {
     pub buffer_to_alloc: HashMap<u64, AllocId>,
     /// Raw image handle -> `AllocId` (populated once bound).
     pub image_to_alloc: HashMap<u64, AllocId>,
-    /// `AllocId` -> synchronization serials and image layout.
+    /// `AllocId` -> synchronization serials.
     pub sync: HashMap<AllocId, ResourceSync>,
-    /// Raw `VkImage` handle -> `AllocId` (for layout updates even before bind).
-    pub image_layouts: HashMap<u64, i32>,
+    /// Raw sparse `VkImage` handle -> per-subresource layout & QFOT state.
+    pub image_states: HashMap<u64, ImageLayoutState>,
+    /// Raw application `VkQueue` handle -> queue family index.
+    pub queue_families: HashMap<u64, u32>,
 }
 
 impl SubmitGate {
@@ -98,19 +202,41 @@ impl SubmitGate {
             buffer_to_alloc: HashMap::new(),
             image_to_alloc: HashMap::new(),
             sync: HashMap::new(),
-            image_layouts: HashMap::new(),
+            image_states: HashMap::new(),
+            queue_families: HashMap::new(),
         }
     }
 
-    /// Queries the latest known layout of an image.
+    /// Registers a newly created sparse image for per-subresource layout tracking.
+    pub fn register_image(
+        &mut self,
+        raw_image: u64,
+        mip_levels: u32,
+        array_layers: u32,
+        exclusive: bool,
+    ) {
+        self.image_states.insert(
+            raw_image,
+            ImageLayoutState::new(mip_levels, array_layers, exclusive),
+        );
+    }
+
+    /// Queries the latest known layout of `(raw_image, mip, layer)`.
     #[must_use]
-    pub fn layout_of(&self, alloc: AllocId, raw_image: u64) -> i32 {
-        self.sync
-            .get(&alloc)
-            .map(|s| s.known_layout)
-            .filter(|&l| l != 0)
-            .or_else(|| self.image_layouts.get(&raw_image).copied())
-            .unwrap_or(0)
+    pub fn subresource_layout(&self, raw_image: u64, mip: u32, layer: u32) -> i32 {
+        self.image_states
+            .get(&raw_image)
+            .map_or(vk::ImageLayout::UNDEFINED.as_raw(), |s| {
+                s.layout_of(mip, layer)
+            })
+    }
+
+    /// Whether `raw_image` may be migrated on `transfer_family` without violating QFOT.
+    #[must_use]
+    pub fn is_image_migratable(&self, raw_image: u64, transfer_family: u32) -> bool {
+        self.image_states
+            .get(&raw_image)
+            .map_or(true, |s| s.is_migratable_on(transfer_family))
     }
 
     /// Computes the maximum `(app_serial, mig_serial)` across `allocs`.
@@ -141,32 +267,39 @@ pub enum WorkerMsg {
     Shutdown,
 }
 
-/// GPU objects owned by the migrator for executing page moves and binds.
+struct BatchSlot {
+    cmd_pre: vk::CommandBuffer,
+    cmd_post: vk::CommandBuffer,
+    scratch_mem: vk::DeviceMemory,
+    scratch_buf: vk::Buffer,
+    in_flight_mig: AtomicU64,
+}
+
+/// GPU objects owned by the migrator for executing pipelined page moves and binds.
 pub struct Migrator {
     pub device: vk::Device,
     pub fp: ash::DeviceFnV1_0,
     pub tl: TimelineFns,
+    pub transfer_family: u32,
     pub transfer_queue: vk::Queue,
     pub sparse_queue: vk::Queue,
     pub app_timeline: vk::Semaphore,
     pub mig_timeline: vk::Semaphore,
     cmd_pool: vk::CommandPool,
-    cmd_pre: vk::CommandBuffer,
-    cmd_post: vk::CommandBuffer,
-    scratch_mem: vk::DeviceMemory,
-    scratch_buf: vk::Buffer,
+    slots: Vec<BatchSlot>,
+    next_slot: AtomicUsize,
     pub migrated_bytes: AtomicU64,
     pub batches: AtomicU64,
 }
 
 // SAFETY: Vulkan device, queues, semaphores, command pool, and buffers are
-// synchronized exclusively through `engine` + `submit_gate` mutexes.
+// synchronized exclusively through `gpu_serial` + `engine` + `submit_gate` mutexes.
 unsafe impl Send for Migrator {}
 // SAFETY: all mutable GPU operations require holding the mutexes.
 unsafe impl Sync for Migrator {}
 
 impl Migrator {
-    /// Creates timeline semaphores, private command pool/buffers, and scratch buffer.
+    /// Creates timeline semaphores, private command pool/buffers, and pipelined scratch slots.
     ///
     /// # Safety
     /// `device`, `fp`, and `queues` must match the created device.
@@ -220,11 +353,12 @@ impl Migrator {
             return Err(res);
         }
 
+        let cmd_count = u32::try_from(RING_SLOTS * 2).unwrap_or(2);
         let alloc_info = vk::CommandBufferAllocateInfo::default()
             .command_pool(cmd_pool)
             .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(2);
-        let mut cmds = [vk::CommandBuffer::null(); 2];
+            .command_buffer_count(cmd_count);
+        let mut cmds = vec![vk::CommandBuffer::null(); RING_SLOTS * 2];
         let res = unsafe { (fp.allocate_command_buffers)(device, &alloc_info, cmds.as_mut_ptr()) };
         if res != vk::Result::SUCCESS {
             unsafe {
@@ -234,15 +368,31 @@ impl Migrator {
             }
             return Err(res);
         }
-        unsafe {
-            ffi::init_child_dispatch(device, vk::Handle::as_raw(cmds[0]) as usize);
-            ffi::init_child_dispatch(device, vk::Handle::as_raw(cmds[1]) as usize);
+        for &cmd in &cmds {
+            // SAFETY: valid device and freshly allocated command buffer.
+            unsafe { ffi::init_child_dispatch(device, vk::Handle::as_raw(cmd) as usize) };
         }
 
-        let (scratch_mem, scratch_buf) =
+        let mut slots = Vec::with_capacity(RING_SLOTS);
+        for i in 0..RING_SLOTS {
             match unsafe { create_scratch(device, &fp, scratch_mem_type) } {
-                Ok(pair) => pair,
+                Ok((scratch_mem, scratch_buf)) => {
+                    slots.push(BatchSlot {
+                        cmd_pre: cmds[i * 2],
+                        cmd_post: cmds[i * 2 + 1],
+                        scratch_mem,
+                        scratch_buf,
+                        in_flight_mig: AtomicU64::new(0),
+                    });
+                }
                 Err(e) => {
+                    for s in slots {
+                        // SAFETY: cleaning up partially constructed ring slots.
+                        unsafe {
+                            (fp.destroy_buffer)(device, s.scratch_buf, std::ptr::null());
+                            (fp.free_memory)(device, s.scratch_mem, std::ptr::null());
+                        }
+                    }
                     unsafe {
                         (fp.destroy_command_pool)(device, cmd_pool, std::ptr::null());
                         (fp.destroy_semaphore)(device, mig_timeline, std::ptr::null());
@@ -250,24 +400,46 @@ impl Migrator {
                     }
                     return Err(e);
                 }
-            };
+            }
+        }
 
         Ok(Self {
             device,
             fp,
             tl,
+            transfer_family: queues.transfer.0,
             transfer_queue,
             sparse_queue,
             app_timeline,
             mig_timeline,
             cmd_pool,
-            cmd_pre: cmds[0],
-            cmd_post: cmds[1],
-            scratch_mem,
-            scratch_buf,
+            slots,
+            next_slot: AtomicUsize::new(0),
             migrated_bytes: AtomicU64::new(0),
             batches: AtomicU64::new(0),
         })
+    }
+
+    /// Picks the next command/scratch ring slot and waits (outside `state` and
+    /// `submit_gate`) only if that slot's previous batch is still in flight.
+    pub fn acquire_slot(&self, watchdog: &Watchdog) -> Result<usize, vk::Result> {
+        let idx = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let target = self.slots[idx].in_flight_mig.load(Ordering::Acquire);
+        if target > 0 {
+            let cur = self.query_counter(self.mig_timeline);
+            if target > cur {
+                let wr = self.wait_counter(self.mig_timeline, target, watchdog.timeout_ns());
+                let after = self.query_counter(self.mig_timeline);
+                if !watchdog.check_wait_result(wr, target, after) {
+                    return Err(if watchdog.is_device_lost() {
+                        vk::Result::ERROR_DEVICE_LOST
+                    } else {
+                        wr
+                    });
+                }
+            }
+        }
+        Ok(idx)
     }
 
     /// Reads the current GPU counter value of `sem`.
@@ -301,8 +473,10 @@ impl Migrator {
     pub unsafe fn destroy(&self) {
         // SAFETY: device is idle during teardown.
         unsafe {
-            (self.fp.destroy_buffer)(self.device, self.scratch_buf, std::ptr::null());
-            (self.fp.free_memory)(self.device, self.scratch_mem, std::ptr::null());
+            for s in &self.slots {
+                (self.fp.destroy_buffer)(self.device, s.scratch_buf, std::ptr::null());
+                (self.fp.free_memory)(self.device, s.scratch_mem, std::ptr::null());
+            }
             (self.fp.destroy_command_pool)(self.device, self.cmd_pool, std::ptr::null());
             (self.fp.destroy_semaphore)(self.device, self.mig_timeline, std::ptr::null());
             (self.fp.destroy_semaphore)(self.device, self.app_timeline, std::ptr::null());
@@ -397,10 +571,52 @@ pub fn chunk_moves(moves: &[Move]) -> Vec<&[Move]> {
     chunks
 }
 
+/// Splits `moves` into `(runnable, deferred)` while preserving rollback safety:
+/// any move whose allocation fails `can_migrate`, or whose destination page was
+/// freed by an earlier deferred move, or whose allocation already has a deferred
+/// move, is placed in `deferred` so `Tiering::revert_moves(&deferred)` always
+/// succeeds cleanly.
+#[must_use]
+pub fn partition_migratable_moves(
+    moves: Vec<Move>,
+    mut can_migrate: impl FnMut(AllocId) -> bool,
+) -> (Vec<Move>, Vec<Move>) {
+    let mut runnable = Vec::with_capacity(moves.len());
+    let mut deferred = Vec::new();
+    let mut deferred_freed: HashSet<(PoolId, u32)> = HashSet::new();
+    let mut deferred_allocs: HashSet<AllocId> = HashSet::new();
+
+    for m in moves {
+        let blocked = deferred_allocs.contains(&m.alloc)
+            || deferred_freed.contains(&(m.to.pool, m.to.page))
+            || !can_migrate(m.alloc);
+        if blocked {
+            deferred_allocs.insert(m.alloc);
+            deferred_freed.insert((m.from.pool, m.from.page));
+            deferred.push(m);
+        } else {
+            runnable.push(m);
+        }
+    }
+    (runnable, deferred)
+}
+
 /// One initial sparse bind of a newly bound resource.
 pub struct InitialBind {
     pub alloc: AllocId,
     pub pages: Vec<PageLoc>,
+}
+
+/// Computes for each move whether a buffer copy may write `to` directly without
+/// staging through scratch (true iff no move in the chunk reads from `to`).
+#[must_use]
+pub fn direct_buffer_copy_flags(moves: &[Move]) -> Vec<bool> {
+    let read_locs: HashSet<(PoolId, u32)> =
+        moves.iter().map(|m| (m.from.pool, m.from.page)).collect();
+    moves
+        .iter()
+        .map(|m| !read_locs.contains(&(m.to.pool, m.to.page)))
+        .collect()
 }
 
 /// Resolved copy/bind description of one move in a chunk.
@@ -414,6 +630,7 @@ enum ResolvedMove {
         dst_off: u64,
         dst_mem: vk::DeviceMemory,
         scratch_off: u64,
+        direct_copy: bool,
         from: PageLoc,
     },
     Image {
@@ -427,13 +644,16 @@ enum ResolvedMove {
     },
 }
 
-/// Executes one chunk of moves plus optional initial binds, returning the
-/// `mig_timeline` serial `M_done` that completes all work.
+/// Executes one chunk of moves plus optional initial binds using ring slot
+/// `slot_idx`, returning the `mig_timeline` serial `M_done` that completes all work.
 ///
-/// Caller holds `engine` (Lock 1) and passes `&submit_gate` (Lock 2) so strict
-/// lock ordering (`engine` -> `submit_gate`) is preserved.
+/// Caller holds `gpu_serial` (Lock 0) and `engine` (Lock 1), has already ensured
+/// `slot_idx` is idle via `Migrator::acquire_slot` (when `!moves.is_empty()`),
+/// and passes `&submit_gate` (Lock 2) so strict lock ordering is preserved.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_batch(
     mig: &Migrator,
+    slot_idx: usize,
     arena: &mut SlabArena,
     resources: &HashMap<AllocId, SparseResource>,
     gate: &Mutex<SubmitGate>,
@@ -481,25 +701,34 @@ pub fn execute_batch(
     }
     let affected_vec: Vec<AllocId> = affected.into_iter().collect();
 
-    // Snapshot image layouts (only active non-UNDEFINED/non-PREINITIALIZED images are copied).
-    let layout_snapshot: HashMap<AllocId, i32> = {
+    // Snapshot per-subresource image layouts for all image moves in this chunk.
+    let move_layouts: Vec<i32> = {
         let g = gate.lock();
-        affected_vec
+        moves
             .iter()
-            .filter_map(|&id| {
-                let res = resources.get(&id)?;
-                if let SparseKind::Image2D { handle, .. } = res.kind {
-                    Some((id, g.layout_of(id, handle)))
-                } else {
-                    None
+            .map(|m| {
+                let Some(res) = resources.get(&m.alloc) else {
+                    return vk::ImageLayout::UNDEFINED.as_raw();
+                };
+                match &res.kind {
+                    SparseKind::Image2D { handle, blocks, .. } => {
+                        let Some(&block) = blocks.get(m.page_index) else {
+                            return vk::ImageLayout::UNDEFINED.as_raw();
+                        };
+                        g.subresource_layout(*handle, block.mip_level, block.array_layer)
+                    }
+                    SparseKind::Buffer { .. } => vk::ImageLayout::UNDEFINED.as_raw(),
                 }
             })
             .collect()
     };
 
-    // Resolve moves into scratch slots 0..k.
+    // Resolve moves into scratch slots 0..k (non-colliding buffer moves copy directly).
+    let direct_flags = direct_buffer_copy_flags(moves);
     let mut resolved = Vec::with_capacity(moves.len());
-    for (slot, m) in moves.iter().enumerate() {
+    for (slot, ((m, &layout), &direct_copy)) in
+        moves.iter().zip(&move_layouts).zip(&direct_flags).enumerate()
+    {
         let Some(res) = resources.get(&m.alloc) else {
             continue;
         };
@@ -523,6 +752,7 @@ pub fn execute_batch(
                     dst_off,
                     dst_mem: dst_slab.memory,
                     scratch_off,
+                    direct_copy,
                     from: m.from,
                 });
             }
@@ -530,7 +760,6 @@ pub fn execute_batch(
                 let Some(&block) = blocks.get(m.page_index) else {
                     continue;
                 };
-                let layout = layout_snapshot.get(&m.alloc).copied().unwrap_or(0);
                 resolved.push(ResolvedMove::Image {
                     img: vk::Handle::from_raw(*handle),
                     block,
@@ -554,14 +783,15 @@ pub fn execute_batch(
         .any(|r| matches!(r, ResolvedMove::Buffer { .. }));
     let need_pre = has_buf_moves || active_img_count > 0;
     let need_post = active_img_count > 0;
+    let ring_slot = &mig.slots[slot_idx % mig.slots.len()];
 
     if need_pre {
-        // SAFETY: cmd_pre is idle (previous batch waited for completion).
-        unsafe { record_cmd_pre(mig, &resolved)? };
+        // SAFETY: `ring_slot` was acquired idle via `acquire_slot`.
+        unsafe { record_cmd_pre(mig, ring_slot, &resolved)? };
     }
     if need_post {
-        // SAFETY: cmd_post is idle (previous batch waited for completion).
-        unsafe { record_cmd_post(mig, &resolved)? };
+        // SAFETY: `ring_slot` was acquired idle via `acquire_slot`.
+        unsafe { record_cmd_post(mig, ring_slot, &resolved)? };
     }
 
     // Build sparse bind descriptors for both moves and initial binds.
@@ -762,7 +992,7 @@ pub fn execute_batch(
             let mut tl_info = vk::TimelineSemaphoreSubmitInfo::default()
                 .wait_semaphore_values(&base_wait_vals)
                 .signal_semaphore_values(&sig_vals);
-            let cmds = [mig.cmd_pre];
+            let cmds = [ring_slot.cmd_pre];
             let submit = vk::SubmitInfo::default()
                 .push_next(&mut tl_info)
                 .wait_semaphores(&base_wait_sems)
@@ -813,7 +1043,7 @@ pub fn execute_batch(
             let mut tl_info = vk::TimelineSemaphoreSubmitInfo::default()
                 .wait_semaphore_values(&w_vals)
                 .signal_semaphore_values(&s_vals);
-            let cmds = [mig.cmd_post];
+            let cmds = [ring_slot.cmd_post];
             let submit = vk::SubmitInfo::default()
                 .push_next(&mut tl_info)
                 .wait_semaphores(&w_sems)
@@ -836,6 +1066,10 @@ pub fn execute_batch(
         done
     };
 
+    if need_pre || need_post {
+        ring_slot.in_flight_mig.store(m_done, Ordering::Release);
+    }
+
     for r in &resolved {
         let from = match *r {
             ResolvedMove::Buffer { from, .. } | ResolvedMove::Image { from, .. } => from,
@@ -856,10 +1090,14 @@ fn is_copyable_layout(layout: i32) -> bool {
         && layout != vk::ImageLayout::PREINITIALIZED.as_raw()
 }
 
-unsafe fn record_cmd_pre(mig: &Migrator, moves: &[ResolvedMove]) -> Result<(), vk::Result> {
+unsafe fn record_cmd_pre(
+    mig: &Migrator,
+    slot: &BatchSlot,
+    moves: &[ResolvedMove],
+) -> Result<(), vk::Result> {
     let fp = &mig.fp;
-    let cmd = mig.cmd_pre;
-    // SAFETY: cmd_pre is idle; caller waits for each batch.
+    let cmd = slot.cmd_pre;
+    // SAFETY: `slot` was acquired idle via `acquire_slot`.
     unsafe {
         let res = (fp.reset_command_buffer)(cmd, vk::CommandBufferResetFlags::empty());
         if res != vk::Result::SUCCESS {
@@ -896,21 +1134,40 @@ unsafe fn record_cmd_pre(mig: &Migrator, moves: &[ResolvedMove]) -> Result<(), v
             );
         }
 
-        // 2. Copy all `from` pages (images and buffers) into the scratch buffer.
+        // 2. Copy non-colliding buffer pages directly src -> dst (1x bandwidth);
+        //    stage WAR-colliding buffer pages and active image blocks into scratch.
+        let mut has_staged_buf = false;
         for r in moves {
             match *r {
                 ResolvedMove::Buffer {
                     src_buf,
                     src_off,
-                    scratch_off,
+                    dst_buf,
+                    dst_off,
+                    direct_copy: true,
                     ..
                 } => {
+                    let region = vk::BufferCopy {
+                        src_offset: src_off,
+                        dst_offset: dst_off,
+                        size: PAGE_SIZE,
+                    };
+                    (fp.cmd_copy_buffer)(cmd, src_buf, dst_buf, 1, &region);
+                }
+                ResolvedMove::Buffer {
+                    src_buf,
+                    src_off,
+                    scratch_off,
+                    direct_copy: false,
+                    ..
+                } => {
+                    has_staged_buf = true;
                     let region = vk::BufferCopy {
                         src_offset: src_off,
                         dst_offset: scratch_off,
                         size: PAGE_SIZE,
                     };
-                    (fp.cmd_copy_buffer)(cmd, src_buf, mig.scratch_buf, 1, &region);
+                    (fp.cmd_copy_buffer)(cmd, src_buf, slot.scratch_buf, 1, &region);
                 }
                 ResolvedMove::Image {
                     img,
@@ -936,7 +1193,7 @@ unsafe fn record_cmd_pre(mig: &Migrator, moves: &[ResolvedMove]) -> Result<(), v
                         cmd,
                         img,
                         vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        mig.scratch_buf,
+                        slot.scratch_buf,
                         1,
                         &region,
                     );
@@ -945,11 +1202,8 @@ unsafe fn record_cmd_pre(mig: &Migrator, moves: &[ResolvedMove]) -> Result<(), v
             }
         }
 
-        // 3. Barrier: all reads into scratch complete before writing buffer destinations
-        //    and before transitioning images to TRANSFER_DST_OPTIMAL.
-        let mem_barrier = vk::MemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+        // 3. Barrier: all reads into scratch complete before writing staged buffer
+        //    destinations and before transitioning images to TRANSFER_DST_OPTIMAL.
         let dst_barriers = collect_subresource_barriers(moves, |_| {
             (
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -958,34 +1212,42 @@ unsafe fn record_cmd_pre(mig: &Migrator, moves: &[ResolvedMove]) -> Result<(), v
                 vk::AccessFlags::TRANSFER_WRITE,
             )
         });
-        (fp.cmd_pipeline_barrier)(
-            cmd,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(),
-            1,
-            &mem_barrier,
-            0,
-            std::ptr::null(),
-            u32::try_from(dst_barriers.len()).unwrap_or(0),
-            dst_barriers.as_ptr(),
-        );
+        if has_staged_buf || !dst_barriers.is_empty() {
+            let mem_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE);
+            (fp.cmd_pipeline_barrier)(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                1,
+                &mem_barrier,
+                0,
+                std::ptr::null(),
+                u32::try_from(dst_barriers.len()).unwrap_or(0),
+                dst_barriers.as_ptr(),
+            );
+        }
 
-        // 4. Copy buffer destinations out of scratch into their new physical pages.
-        for r in moves {
-            if let ResolvedMove::Buffer {
-                dst_buf,
-                dst_off,
-                scratch_off,
-                ..
-            } = *r
-            {
-                let region = vk::BufferCopy {
-                    src_offset: scratch_off,
-                    dst_offset: dst_off,
-                    size: PAGE_SIZE,
-                };
-                (fp.cmd_copy_buffer)(cmd, mig.scratch_buf, dst_buf, 1, &region);
+        // 4. Copy staged (WAR-colliding) buffer destinations out of scratch.
+        if has_staged_buf {
+            for r in moves {
+                if let ResolvedMove::Buffer {
+                    dst_buf,
+                    dst_off,
+                    scratch_off,
+                    direct_copy: false,
+                    ..
+                } = *r
+                {
+                    let region = vk::BufferCopy {
+                        src_offset: scratch_off,
+                        dst_offset: dst_off,
+                        size: PAGE_SIZE,
+                    };
+                    (fp.cmd_copy_buffer)(cmd, slot.scratch_buf, dst_buf, 1, &region);
+                }
             }
         }
 
@@ -997,10 +1259,14 @@ unsafe fn record_cmd_pre(mig: &Migrator, moves: &[ResolvedMove]) -> Result<(), v
     Ok(())
 }
 
-unsafe fn record_cmd_post(mig: &Migrator, moves: &[ResolvedMove]) -> Result<(), vk::Result> {
+unsafe fn record_cmd_post(
+    mig: &Migrator,
+    slot: &BatchSlot,
+    moves: &[ResolvedMove],
+) -> Result<(), vk::Result> {
     let fp = &mig.fp;
-    let cmd = mig.cmd_post;
-    // SAFETY: cmd_post is idle; caller waits for each batch.
+    let cmd = slot.cmd_post;
+    // SAFETY: `slot` was acquired idle via `acquire_slot`.
     unsafe {
         let res = (fp.reset_command_buffer)(cmd, vk::CommandBufferResetFlags::empty());
         if res != vk::Result::SUCCESS {
@@ -1040,7 +1306,7 @@ unsafe fn record_cmd_post(mig: &Migrator, moves: &[ResolvedMove]) -> Result<(), 
                 };
                 (fp.cmd_copy_buffer_to_image)(
                     cmd,
-                    mig.scratch_buf,
+                    slot.scratch_buf,
                     img,
                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                     1,
@@ -1194,7 +1460,8 @@ mod tests {
     #[test]
     fn chunks_respect_max_size_and_split_reuse_hazards() {
         let mut moves = Vec::new();
-        for i in 0..20u32 {
+        let total = MAX_BATCH_MOVES as u32 + 4;
+        for i in 0..total {
             moves.push(mv(1, i as usize, (PoolId::Vram, i), (PoolId::Host, i)));
         }
         let chunks = chunk_moves(&moves);
@@ -1209,5 +1476,86 @@ mod tests {
         ];
         let chunks = chunk_moves(&hazard);
         assert_eq!(chunks.len(), 2);
+    }
+
+    #[test]
+    fn image_layout_state_tracks_subresources_and_qfot() {
+        let mut st = ImageLayoutState::new(4, 2, true);
+        assert_eq!(st.layout_of(0, 0), vk::ImageLayout::UNDEFINED.as_raw());
+        // Undefined image can still bind-sparse regardless of family.
+        assert!(st.is_migratable_on(0));
+
+        // Transition mip 0 of layer 0 to TRANSFER_DST on transfer family 2.
+        st.apply_transition(
+            &LayoutTransition {
+                image: 1,
+                base_mip: 0,
+                level_count: 1,
+                base_layer: 0,
+                layer_count: 1,
+                new_layout: vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw(),
+                dst_queue_family: vk::QUEUE_FAMILY_IGNORED,
+            },
+            Some(2),
+        );
+        assert_eq!(
+            st.layout_of(0, 0),
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL.as_raw()
+        );
+        assert_eq!(st.layout_of(1, 0), vk::ImageLayout::UNDEFINED.as_raw());
+        assert_eq!(st.layout_of(0, 1), vk::ImageLayout::UNDEFINED.as_raw());
+        assert!(!st.is_migratable_on(0));
+        assert!(st.is_migratable_on(2));
+
+        // Transfer remaining mips & layers to SHADER_READ_ONLY and hand off to family 0.
+        st.apply_transition(
+            &LayoutTransition {
+                image: 1,
+                base_mip: 0,
+                level_count: vk::REMAINING_MIP_LEVELS,
+                base_layer: 0,
+                layer_count: vk::REMAINING_ARRAY_LAYERS,
+                new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw(),
+                dst_queue_family: 0,
+            },
+            Some(2),
+        );
+        assert_eq!(
+            st.layout_of(3, 1),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL.as_raw()
+        );
+        assert!(st.is_migratable_on(0));
+        assert!(!st.is_migratable_on(2));
+    }
+
+    #[test]
+    fn partition_migratable_defers_dependent_reuses() {
+        // Move 0 (alloc 1, foreign) frees VRAM 5.
+        // Move 1 (alloc 2, local) reuses VRAM 5 -> must also be deferred!
+        // Move 2 (alloc 3, local) uses VRAM 6 -> runnable.
+        let moves = vec![
+            mv(1, 0, (PoolId::Vram, 5), (PoolId::Host, 0)),
+            mv(2, 0, (PoolId::Host, 1), (PoolId::Vram, 5)),
+            mv(3, 0, (PoolId::Vram, 6), (PoolId::Host, 2)),
+        ];
+        let (runnable, deferred) = partition_migratable_moves(moves, |id| id != AllocId(1));
+        assert_eq!(runnable.len(), 1);
+        assert_eq!(runnable[0].alloc, AllocId(3));
+        assert_eq!(deferred.len(), 2);
+        assert_eq!(deferred[0].alloc, AllocId(1));
+        assert_eq!(deferred[1].alloc, AllocId(2));
+    }
+
+    #[test]
+    fn direct_buffer_copy_flags_bypass_scratch_except_on_war_collision() {
+        let moves = [
+            // Move 0 frees VRAM 5 -> Host 0 (Host 0 is not read in chunk -> direct).
+            mv(1, 0, (PoolId::Vram, 5), (PoolId::Host, 0)),
+            // Move 1 writes VRAM 5 which Move 0 reads -> WAR collision -> must stage via scratch.
+            mv(2, 0, (PoolId::Host, 1), (PoolId::Vram, 5)),
+            // Move 2 writes VRAM 8 (unread in chunk) -> direct.
+            mv(3, 0, (PoolId::Host, 2), (PoolId::Vram, 8)),
+        ];
+        assert_eq!(direct_buffer_copy_flags(&moves), vec![true, false, true]);
     }
 }

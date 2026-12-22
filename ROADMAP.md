@@ -76,10 +76,10 @@ Treat these as the ground rules of the design:
 - Target matrix: **Linux x86_64 and aarch64 first-class**; Windows x86_64 and Android arm64 are later goals (M9). Cross-compile in CI for every first-class target.
 - Build the Linux `cdylib` against a conservative glibc baseline (e.g. via `cargo-zigbuild` or a container with an older glibc) so one binary runs on many distributions.
 - Packaging: manifest JSON template + install location handled by `cargo xtask install` (user-level path by default, system path optional). No distro-specific assumptions.
-- Configuration through environment variables (and optionally one config file), all documented in `docs/CONFIG.md`:
+- Configuration through environment variables (and the `vkpager` launcher CLI), all documented in `docs/CONFIG.md`:
   - `VKPAGER_MODE=off|passthrough|tier|sparse`
-  - `VKPAGER_VRAM_FRACTION` (default `0.90`), `VKPAGER_HOST_FRACTION` (default `0.20`), `VKPAGER_VRAM_HEADROOM_MB`
-  - `VKPAGER_LOG=error|warn|info|debug|trace`
+  - `VKPAGER_VRAM_FRACTION` (default `0.90`), `VKPAGER_HOST_FRACTION` (default `0.20`), `VKPAGER_VRAM_HEADROOM_MB`, `VKPAGER_REPORT_VRAM_MB` (default `off`)
+  - `VKPAGER_LOG=off|error|warn|info|debug|trace`
   - `VKPAGER_DISABLE=1` as a hard kill switch (the manifest's `disable_environment` should use it).
 
 ---
@@ -92,6 +92,7 @@ rust-toolchain.toml       pinned stable toolchain, documented MSRV
 crates/
   core/                   pure Rust: page pool, page table, policy, accounting (no Vulkan, no unsafe)
   layer/                  cdylib: loader interface, dispatch, hooks, resource tracking, migration
+  cli/                    self-configuring `vkpager` launcher binary (pure std)
   testapp/                Vulkan stress/benchmark app (allocates beyond VRAM, measures frame times)
 xtask/                    build, install manifest, run test suites
 docs/                     ARCHITECTURE.md, CONFIG.md, DECISIONS.md, COMPATIBILITY.md
