@@ -3,10 +3,12 @@
 //! Handles returned to the application are the driver's own `VkDeviceMemory`
 //! handles (no sub-allocation yet), so no handle translation is needed.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::Arc;
 
 use ash::vk;
+use parking_lot::Mutex;
 
 use crate::ffi;
 use crate::guard::{guard, guard_opt};
@@ -16,6 +18,165 @@ use crate::{config, platform};
 
 const MEMORY_PRIORITY_ALLOCATE_INFO_EXT: vk::StructureType =
     vk::StructureType::from_raw(1_000_238_001);
+
+/// Imports 2 MiB-aligned `MADV_HUGEPAGE` anonymous host RAM regions into Vulkan
+/// via `VK_EXT_external_memory_host` so large spilled buffers use 2 MiB Transparent
+/// Huge Pages in GPU MMU / IOMMU TLBs instead of fragmented 4 KiB pages.
+pub struct HostHugeImporter {
+    get_ptr_props: vk::PFN_vkGetMemoryHostPointerPropertiesEXT,
+    mappings: Mutex<HashMap<u64, (usize, usize)>>,
+}
+
+impl HostHugeImporter {
+    /// Probes whether `VK_EXT_external_memory_host` is enabled on `device` and
+    /// compatible with 2 MiB host pointer alignment.
+    pub fn probe(
+        instance: &InstanceData,
+        pd: vk::PhysicalDevice,
+        device: vk::Device,
+        gdpa: vk::PFN_vkGetDeviceProcAddr,
+    ) -> Option<Self> {
+        if instance.api_version < vk::API_VERSION_1_1 {
+            return None;
+        }
+        // SAFETY: valid device handle and NUL-terminated command name.
+        let get_ptr_props: vk::PFN_vkGetMemoryHostPointerPropertiesEXT = unsafe {
+            cast_fn(gdpa(
+                device,
+                c"vkGetMemoryHostPointerPropertiesEXT".as_ptr(),
+            ))?
+        };
+
+        // SAFETY: querying physical device properties2 through the next layer.
+        let get_pd_props2: vk::PFN_vkGetPhysicalDeviceProperties2 = unsafe {
+            let p = (instance.next_get_instance_proc_addr)(
+                instance.instance.handle(),
+                c"vkGetPhysicalDeviceProperties2".as_ptr(),
+            );
+            let p = if p.is_some() {
+                p
+            } else {
+                (instance.next_get_instance_proc_addr)(
+                    instance.instance.handle(),
+                    c"vkGetPhysicalDeviceProperties2KHR".as_ptr(),
+                )
+            };
+            cast_fn(p)?
+        };
+        let mut ext_props = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut ext_props);
+        // SAFETY: valid physical device and structure chain.
+        unsafe { get_pd_props2(pd, &mut props2) };
+        let min_align = ext_props.min_imported_host_pointer_alignment;
+        if min_align == 0
+            || !min_align.is_power_of_two()
+            || platform::HUGE_PAGE_SIZE % min_align != 0
+        {
+            return None;
+        }
+        log::info!(
+            "2 MiB HugePage host memory import active (VK_EXT_external_memory_host, min_align={min_align})"
+        );
+        Some(Self {
+            get_ptr_props,
+            mappings: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Attempts to allocate `size` bytes (`>= 2 MiB`) of 2 MiB-aligned `MADV_HUGEPAGE`
+    /// host RAM and import it via `VK_EXT_external_memory_host`, preferring
+    /// `preferred_host_type` and falling back to any other type in `host_visible_mask`.
+    /// Returns `None` on any driver refusal so callers fall back cleanly to `vkAllocateMemory`.
+    ///
+    /// # Safety
+    /// `device` and `fp` must be valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn try_alloc(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        size: u64,
+        allowed_type_bits: u32,
+        host_visible_mask: u32,
+        preferred_host_type: u32,
+        alloc_flags: vk::MemoryAllocateFlags,
+    ) -> Option<(vk::DeviceMemory, u32)> {
+        if size < platform::HUGE_PAGE_SIZE || host_visible_mask == 0 {
+            return None;
+        }
+        let (ptr, aligned_len) = platform::alloc_hugepage_ram(size)?;
+        let mut ptr_props = vk::MemoryHostPointerPropertiesEXT::default();
+        // SAFETY: `ptr` is a live 2 MiB-aligned host mapping.
+        let pr = unsafe {
+            (self.get_ptr_props)(
+                device,
+                vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT,
+                ptr,
+                &mut ptr_props,
+            )
+        };
+        let usable = ptr_props.memory_type_bits & allowed_type_bits & host_visible_mask;
+        if pr != vk::Result::SUCCESS || usable == 0 {
+            // SAFETY: import was not performed; safe to unmap immediately.
+            unsafe { platform::free_hugepage_ram(ptr, aligned_len) };
+            return None;
+        }
+        let chosen_type =
+            if preferred_host_type < 32 && (usable & (1u32 << preferred_host_type)) != 0 {
+                preferred_host_type
+            } else {
+                usable.trailing_zeros()
+            };
+
+        let mut import_info = vk::ImportMemoryHostPointerInfoEXT::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::HOST_ALLOCATION_EXT)
+            .host_pointer(ptr);
+        let mut flags_info = vk::MemoryAllocateFlagsInfo::default().flags(alloc_flags);
+        let mut alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(aligned_len as u64)
+            .memory_type_index(chosen_type)
+            .push_next(&mut import_info);
+        if !alloc_flags.is_empty() {
+            alloc_info = alloc_info.push_next(&mut flags_info);
+        }
+
+        let mut mem = vk::DeviceMemory::null();
+        // SAFETY: `alloc_info`, `import_info`, and `flags_info` live across the call.
+        let res = unsafe { (fp.allocate_memory)(device, &alloc_info, std::ptr::null(), &mut mem) };
+        if res != vk::Result::SUCCESS || mem == vk::DeviceMemory::null() {
+            // SAFETY: `vkAllocateMemory` failed, so the driver owns no reference to `ptr`.
+            unsafe { platform::free_hugepage_ram(ptr, aligned_len) };
+            return None;
+        }
+        self.mappings
+            .lock()
+            .insert(vk::Handle::as_raw(mem), (ptr as usize, aligned_len));
+        Some((mem, chosen_type))
+    }
+
+    /// Unmaps the 2 MiB HugePage backing for `raw_mem`, if it was imported by us.
+    ///
+    /// # Safety
+    /// Must be called AFTER `vkFreeMemory` has returned for `raw_mem`.
+    pub unsafe fn on_free_driver_memory(&self, raw_mem: u64) {
+        if let Some((addr, len)) = self.mappings.lock().remove(&raw_mem) {
+            // SAFETY: driver already unpinned `raw_mem`.
+            unsafe { platform::free_hugepage_ram(addr as *mut c_void, len) };
+        }
+    }
+
+    /// Unmaps any remaining mappings after `vkDestroyDevice` returns.
+    ///
+    /// # Safety
+    /// Must be called AFTER `vkDestroyDevice` has returned.
+    pub unsafe fn drain_unfreed(&self) {
+        let leaked: Vec<(usize, usize)> = self.mappings.lock().drain().map(|(_, v)| v).collect();
+        for (addr, len) in leaked {
+            // SAFETY: device is destroyed, so no GPU/driver references remain.
+            unsafe { platform::free_hugepage_ram(addr as *mut c_void, len) };
+        }
+    }
+}
 
 /// Live `VK_EXT_memory_budget` query handle, safe to share with the worker thread.
 #[derive(Clone, Copy)]
@@ -365,9 +526,20 @@ pub unsafe extern "system" fn allocate_memory(
             return vk::Result::SUCCESS;
         }
     }
+    // If a non-vmem ReBAR or pure DEVICE_LOCAL allocation exceeds the current
+    // VRAM budget while sparse mode is active, evict cold sparse textures first
+    // so ReBAR upload buffers and pinned allocations stay in real physical VRAM.
+    if let Some(sparse) = data.sparse.as_ref() {
+        // SAFETY: `info` is valid for the call.
+        let (size, mem_type) = unsafe { ((*info).allocation_size, (*info).memory_type_index) };
+        if tier.is_rebar_device_local(mem_type) || tier.is_pure_device_local(mem_type) {
+            guard((), || sparse.evict_for_vram_need(size));
+        }
+    }
     // SAFETY: `info` is valid for the call.
-    let result = guard_opt(|| unsafe { tiered_allocate(tier, &*info, &forward, out) })
-        .unwrap_or_else(|| forward(info));
+    let result =
+        guard_opt(|| unsafe { tiered_allocate(device, &data.fp, tier, &*info, &forward, out) })
+            .unwrap_or_else(|| forward(info));
     if result == vk::Result::SUCCESS {
         if let Some(track) = data.track.as_ref() {
             // SAFETY: success means `*out` holds the new handle; `info` is valid.
@@ -409,7 +581,26 @@ unsafe fn chain_pins(mut next: *const c_void) -> bool {
     false
 }
 
+unsafe fn extract_alloc_flags(mut next: *const c_void) -> vk::MemoryAllocateFlags {
+    const FLAGS: vk::StructureType = vk::StructureType::MEMORY_ALLOCATE_FLAGS_INFO;
+    let mut out = vk::MemoryAllocateFlags::empty();
+    while !next.is_null() {
+        let base = next.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: valid pNext chain.
+        let (s_type, following) = unsafe { ((*base).s_type, (*base).p_next) };
+        if s_type == FLAGS {
+            // SAFETY: matched sType.
+            let fi = unsafe { &*next.cast::<vk::MemoryAllocateFlagsInfo<'_>>() };
+            out |= fi.flags;
+        }
+        next = following.cast();
+    }
+    out
+}
+
 unsafe fn tiered_allocate(
+    device: vk::Device,
+    fp: &ash::DeviceFnV1_0,
     tier: &Tier,
     info: &vk::MemoryAllocateInfo<'_>,
     forward: Forward<'_>,
@@ -432,7 +623,7 @@ unsafe fn tiered_allocate(
             if result == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
                 && redirectable
                 && tier.is_spillable(memory_type)
-                && unsafe { spill(tier, info, forward, out) }
+                && unsafe { spill(device, fp, tier, info, forward, out) }
             {
                 return vk::Result::SUCCESS;
             }
@@ -440,7 +631,7 @@ unsafe fn tiered_allocate(
         }
         Admission::Spill(heap) => {
             // SAFETY: as above.
-            if unsafe { spill(tier, info, forward, out) } {
+            if unsafe { spill(device, fp, tier, info, forward, out) } {
                 return vk::Result::SUCCESS;
             }
             // Host pool exhausted or refused: behave exactly as without the layer.
@@ -457,8 +648,11 @@ unsafe fn tiered_allocate(
     }
 }
 
-/// Retries an allocation on the host fallback type. True on success.
+/// Retries an allocation on the host fallback type (preferring 2 MiB HugePage
+/// host import for allocations >= 2 MiB when `VK_EXT_external_memory_host` is active).
 unsafe fn spill(
+    device: vk::Device,
+    fp: &ash::DeviceFnV1_0,
     tier: &Tier,
     info: &vk::MemoryAllocateInfo<'_>,
     forward: Forward<'_>,
@@ -468,8 +662,33 @@ unsafe fn spill(
     if !tier.host_reserve(size) {
         return false;
     }
+    let fb_type = tier.fallback_type();
+    if let Some(imp) = tier.huge_importer() {
+        // SAFETY: `info.p_next` is valid.
+        let flags = unsafe { extract_alloc_flags(info.p_next) };
+        if let Some((huge_mem, chosen_type)) = unsafe {
+            imp.try_alloc(
+                device,
+                fp,
+                size,
+                u32::MAX,
+                tier.host_visible_mask(),
+                fb_type,
+                flags,
+            )
+        } {
+            // SAFETY: `out` is writable.
+            unsafe { *out = huge_mem };
+            tier.commit(vk::Handle::as_raw(huge_mem), size, Pool::Host);
+            log::info!(
+                "spilled {} MiB to 2 MiB HugePage host memory (type {chosen_type})",
+                size >> 20
+            );
+            return true;
+        }
+    }
     let mut copy = *info;
-    copy.memory_type_index = tier.fallback_type();
+    copy.memory_type_index = fb_type;
     if forward(&copy) == vk::Result::SUCCESS {
         // SAFETY: success means `*out` holds the new handle.
         tier.commit(vk::Handle::as_raw(unsafe { *out }), size, Pool::Host);
@@ -503,14 +722,19 @@ pub unsafe extern "system" fn free_memory(
             return;
         }
     }
+    let raw = vk::Handle::as_raw(memory);
     if let Some(tier) = &data.tier {
-        guard((), || tier.release_handle(vk::Handle::as_raw(memory)));
+        guard((), || tier.release_handle(raw));
     }
     if let Some(track) = &data.track {
-        guard((), || track.on_free(vk::Handle::as_raw(memory)));
+        guard((), || track.on_free(raw));
     }
     // SAFETY: forwarding application arguments unchanged.
     unsafe { (data.fp.free_memory)(device, memory, allocator) };
+    if let Some(tier) = &data.tier {
+        // SAFETY: driver `vkFreeMemory` already returned, so any imported host pointer is unpinned.
+        guard((), || unsafe { tier.post_free_driver_memory(raw) });
+    }
 }
 
 /// Hook for `vkGetDeviceQueue` that hides layer-owned private queues.

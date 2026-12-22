@@ -345,6 +345,18 @@ impl Tiering {
         moves
     }
 
+    /// Evicts up to `want` movable VRAM pages to host RAM so external pinned
+    /// or non-sparse VRAM allocations (such as Ray Tracing BVHs, BDA buffers,
+    /// Render Targets, or Resizable BAR upload buffers) fit inside VRAM.
+    #[must_use]
+    pub fn evict_vram_pages(&mut self, want: u64) -> Vec<Move> {
+        let mut moves = Vec::new();
+        if want > 0 {
+            self.evict_pages(want, &mut moves);
+        }
+        moves
+    }
+
     /// Trims VRAM back toward the low watermark when above the high watermark
     /// (for example after a dynamic budget shrink), then promotes host pages of
     /// allocations used in the current submit up to the high watermark.

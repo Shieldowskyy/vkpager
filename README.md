@@ -1,8 +1,30 @@
 # vkpager
 
+[![Release v0.1.0](https://img.shields.io/badge/release-v0.1.0-2ea44f?logo=github&logoColor=white)](https://github.com/Shieldowskyy/vkpager/releases)
+[![Pure Rust](https://img.shields.io/badge/language-Pure_Rust-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Vulkan](https://img.shields.io/badge/API-Vulkan_1.1%E2%80%931.4-AC162C?logo=vulkan&logoColor=white)](https://www.vulkan.org/)
+[![NVIDIA](https://img.shields.io/badge/NVIDIA-VRAM_Offload-76B900?logo=nvidia&logoColor=white)](#why-vkpager)
+[![Linux](https://img.shields.io/badge/Linux-x86__64_%7C_aarch64-FCC624?logo=linux&logoColor=black)](#1-one-time-install-no-compiling-no-sudo)
+
 An implicit Vulkan layer written in Rust that tiers memory between VRAM and
 pinned host RAM, so applications get slower instead of crashing with
 `VK_ERROR_OUT_OF_DEVICE_MEMORY` when VRAM runs out.
+
+## Why `vkpager`?
+
+On Windows (WDDM) and on Linux Mesa drivers (AMD/Intel), running out of physical
+VRAM transparently offloads excess GPU memory into system RAM. **On Linux with
+the proprietary NVIDIA driver, Vulkan does not automatically offload excess
+`DEVICE_LOCAL` VRAM allocations to system RAM by default** — once physical VRAM
+fills up, allocations fail hard with `VK_ERROR_OUT_OF_DEVICE_MEMORY` and the
+game crashes (or refuses to enable High/Ultra textures on 4–8 GB cards).
+
+`vkpager` works around this limitation entirely in userspace — with **no kernel
+modules and no driver patches** — by intercepting Vulkan memory and resource
+creation, paging 2D/3D textures in 64 KiB sparse blocks between VRAM and pinned
+host RAM, and spilling excess buffers to host memory. The layer remains
+vendor-neutral using standard Vulkan APIs and automatically acts as a safe
+no-op pass-through on integrated / unified-memory GPUs.
 
 Status: **`v0.1.0` portable Linux release** (`x86_64` & `aarch64`, static CLI
 launcher + `glibc 2.28` Vulkan layer; milestones **M0–M8** & **M10** packaging
@@ -28,7 +50,11 @@ multi-device, and multi-GPU compatibility). See [ROADMAP.md](ROADMAP.md).
 - `crates/core` — pure-Rust page pools, page table, LRU eviction policy, budget
   accounting, and trace replay (`#![forbid(unsafe_code)]`, no Vulkan dependency)
 - `crates/layer` — implicit Vulkan layer `cdylib` (loader negotiation, dispatch
-  firewall, allocation interception, usage tracking, sparse migration engine)
+  firewall, allocation interception, usage tracking, sparse migration engine,
+  optional virtual VRAM reporting)
+- `crates/cli` — self-configuring `vkpager` launcher binary (auto-locates
+  `libvkpager_layer.so`, generates the implicit-layer manifest, sets env vars
+  and Steam/Proton paths, streams live logs to stderr)
 - `crates/testapp` — deterministic CPU simulator (`--mode off|tier`) and
   hard-capped real-GPU suites (`gpu-probe`, `gpu-bench`, `gpu-soak`,
   `gpu-compat`)

@@ -565,6 +565,7 @@ name = "vkpager-layer"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "libc",
  "log",
  "parking_lot",
  "thiserror",

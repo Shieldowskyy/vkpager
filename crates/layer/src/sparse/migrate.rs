@@ -186,6 +186,14 @@ pub struct SubmitGate {
     pub image_states: HashMap<u64, ImageLayoutState>,
     /// Raw application `VkQueue` handle -> queue family index.
     pub queue_families: HashMap<u64, u32>,
+    /// Whether `vkGetDescriptorEXT` has been observed on this device.
+    pub observed_get_descriptor: bool,
+    /// Sparse `AllocId`s whose views have been written via `vkGetDescriptorEXT`.
+    pub desc_exposed_allocs: HashSet<AllocId>,
+    /// Unbound sparse `VkImage` handles already referenced by `vkGetDescriptorEXT`.
+    pub pending_desc_images: HashSet<u64>,
+    /// Newly written descriptor-buffer `AllocId`s to touch on the next submit.
+    pub pending_desc_touches: Vec<AllocId>,
 }
 
 impl SubmitGate {
@@ -200,6 +208,10 @@ impl SubmitGate {
             sync: HashMap::new(),
             image_states: HashMap::new(),
             queue_families: HashMap::new(),
+            observed_get_descriptor: false,
+            desc_exposed_allocs: HashSet::new(),
+            pending_desc_images: HashSet::new(),
+            pending_desc_touches: Vec::new(),
         }
     }
 
@@ -286,6 +298,8 @@ pub struct Migrator {
     next_slot: AtomicUsize,
     pub migrated_bytes: AtomicU64,
     pub batches: AtomicU64,
+    /// Bytes of `DEVICE_LOCAL` VRAM consumed by the migrator's scratch ring.
+    pub vram_scratch_bytes: u64,
 }
 
 // SAFETY: Vulkan device, queues, semaphores, command pool, and buffers are
@@ -296,6 +310,8 @@ unsafe impl Sync for Migrator {}
 
 impl Migrator {
     /// Creates timeline semaphores, private command pool/buffers, and pipelined scratch slots.
+    /// Prefers `preferred_scratch_type` (e.g. `DEVICE_LOCAL` VRAM to avoid PCIe round-trips
+    /// on image migration and VRAM compaction), falling back per slot to `fallback_scratch_type`.
     ///
     /// # Safety
     /// `device`, `fp`, and `queues` must match the created device.
@@ -304,7 +320,9 @@ impl Migrator {
         fp: ash::DeviceFnV1_0,
         tl: TimelineFns,
         queues: &QueuePlan,
-        scratch_mem_type: u32,
+        preferred_scratch_type: u32,
+        fallback_scratch_type: Option<u32>,
+        prefer_is_vram: bool,
     ) -> Result<Self, vk::Result> {
         let mut transfer_queue = vk::Queue::null();
         let mut sparse_queue = vk::Queue::null();
@@ -370,9 +388,21 @@ impl Migrator {
         }
 
         let mut slots = Vec::with_capacity(RING_SLOTS);
+        let mut vram_scratch_bytes = 0u64;
         for i in 0..RING_SLOTS {
-            match unsafe { create_scratch(device, &fp, scratch_mem_type) } {
-                Ok((scratch_mem, scratch_buf)) => {
+            match unsafe {
+                create_scratch(
+                    device,
+                    &fp,
+                    preferred_scratch_type,
+                    fallback_scratch_type,
+                    prefer_is_vram,
+                )
+            } {
+                Ok((scratch_mem, scratch_buf, alloc_bytes, in_vram)) => {
+                    if in_vram {
+                        vram_scratch_bytes = vram_scratch_bytes.saturating_add(alloc_bytes);
+                    }
                     slots.push(BatchSlot {
                         cmd_pre: cmds[i * 2],
                         cmd_post: cmds[i * 2 + 1],
@@ -413,6 +443,7 @@ impl Migrator {
             next_slot: AtomicUsize::new(0),
             migrated_bytes: AtomicU64::new(0),
             batches: AtomicU64::new(0),
+            vram_scratch_bytes,
         })
     }
 
@@ -501,8 +532,10 @@ unsafe fn create_timeline_semaphore(
 unsafe fn create_scratch(
     device: vk::Device,
     fp: &ash::DeviceFnV1_0,
-    mem_type: u32,
-) -> Result<(vk::DeviceMemory, vk::Buffer), vk::Result> {
+    preferred_type: u32,
+    fallback_type: Option<u32>,
+    prefer_is_vram: bool,
+) -> Result<(vk::DeviceMemory, vk::Buffer, u64, bool), vk::Result> {
     let buf_info = vk::BufferCreateInfo::default()
         .size(SCRATCH_SIZE)
         .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
@@ -517,26 +550,40 @@ unsafe fn create_scratch(
     // SAFETY: `buf` is valid.
     unsafe { (fp.get_buffer_memory_requirements)(device, buf, &mut req) };
     let size = req.size.max(SCRATCH_SIZE);
-    let alloc = vk::MemoryAllocateInfo::default()
-        .allocation_size(size)
-        .memory_type_index(mem_type);
-    let mut mem = vk::DeviceMemory::null();
-    // SAFETY: valid allocate info.
-    let res = unsafe { (fp.allocate_memory)(device, &alloc, std::ptr::null(), &mut mem) };
-    if res != vk::Result::SUCCESS {
-        unsafe { (fp.destroy_buffer)(device, buf, std::ptr::null()) };
-        return Err(res);
-    }
-    // SAFETY: binding offset 0 to dedicated scratch memory.
-    let res = unsafe { (fp.bind_buffer_memory)(device, buf, mem, 0) };
-    if res != vk::Result::SUCCESS {
-        unsafe {
-            (fp.destroy_buffer)(device, buf, std::ptr::null());
-            (fp.free_memory)(device, mem, std::ptr::null());
+
+    let mut candidates = [(preferred_type, prefer_is_vram), (0, false)];
+    let candidate_len = if let Some(fb) = fallback_type.filter(|&f| f != preferred_type) {
+        candidates[1] = (fb, false);
+        2
+    } else {
+        1
+    };
+
+    let mut last_err = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
+    for &(mem_type, in_vram) in &candidates[..candidate_len] {
+        if mem_type < 32 && (req.memory_type_bits & (1u32 << mem_type)) == 0 {
+            continue;
         }
-        return Err(res);
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(size)
+            .memory_type_index(mem_type);
+        let mut mem = vk::DeviceMemory::null();
+        // SAFETY: valid allocate info.
+        let res = unsafe { (fp.allocate_memory)(device, &alloc, std::ptr::null(), &mut mem) };
+        if res == vk::Result::SUCCESS {
+            // SAFETY: binding offset 0 to dedicated scratch memory.
+            let bind_res = unsafe { (fp.bind_buffer_memory)(device, buf, mem, 0) };
+            if bind_res == vk::Result::SUCCESS {
+                return Ok((mem, buf, size, in_vram));
+            }
+            unsafe { (fp.free_memory)(device, mem, std::ptr::null()) };
+            last_err = bind_res;
+        } else {
+            last_err = res;
+        }
     }
-    Ok((mem, buf))
+    unsafe { (fp.destroy_buffer)(device, buf, std::ptr::null()) };
+    Err(last_err)
 }
 
 /// Splits a sequence of moves into scratch-sized chunks with no intra-chunk

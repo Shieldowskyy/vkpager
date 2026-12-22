@@ -110,6 +110,9 @@ pub enum SparseKind {
         memory_type_bits: u32,
         /// Pinned VRAM memory holding the opaque mip tail, if non-empty.
         mip_tail_memory: Option<vk::DeviceMemory>,
+        /// True when created with `VK_IMAGE_USAGE_STORAGE_BIT` (e.g. UE5 Lumen
+        /// caches and Virtual Shadow Map pools), keeping higher VRAM residency priority.
+        is_storage: bool,
     },
 }
 
@@ -269,8 +272,7 @@ pub fn is_image_eligible(
         | vk::ImageCreateFlags::SPARSE_ALIASED
         | vk::ImageCreateFlags::PROTECTED
         | vk::ImageCreateFlags::DISJOINT
-        | vk::ImageCreateFlags::SPLIT_INSTANCE_BIND_REGIONS
-        | vk::ImageCreateFlags::ALIAS;
+        | vk::ImageCreateFlags::SPLIT_INSTANCE_BIND_REGIONS;
     if info.flags.intersects(disallowed_flags) {
         return false;
     }
@@ -280,6 +282,16 @@ pub fn is_image_eligible(
         | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
         | vk::ImageUsageFlags::INPUT_ATTACHMENT;
     if info.usage.intersects(pinned_usage) {
+        return false;
+    }
+    // VKD3D-Proton sets `VK_IMAGE_CREATE_ALIAS_BIT` on D3D12 `CreatePlacedResource`
+    // textures (used heavily by UE5's texture streaming heaps). Pure read-only
+    // sampled/transfer textures cannot share GPU-written data via aliasing, so
+    // they can be paged sparsely after stripping `ALIAS`; keep `ALIAS | STORAGE`
+    // images non-sparse so RenderGraph transient UAVs continue sharing memory.
+    if info.flags.contains(vk::ImageCreateFlags::ALIAS)
+        && info.usage.contains(vk::ImageUsageFlags::STORAGE)
+    {
         return false;
     }
     let Some((bw, bh, block_bytes)) = format_block_info(info.format) else {
@@ -466,6 +478,17 @@ mod tests {
         let mut ext = vk::ExternalMemoryImageCreateInfo::default();
         let external = good.push_next(&mut ext);
         assert!(!is_image_eligible(&external, 64 * 1024, true, true));
+
+        // UE5 / VKD3D-Proton D3D12 CreatePlacedResource pattern (`VK_IMAGE_CREATE_ALIAS_BIT`):
+        // pure sampled textures are eligible, whereas aliased STORAGE / attachment targets stay non-sparse.
+        let placed_sampled = good.flags(vk::ImageCreateFlags::ALIAS);
+        assert!(is_image_eligible(&placed_sampled, 1024 * 1024, true, true));
+        let placed_uav = good
+            .flags(vk::ImageCreateFlags::ALIAS)
+            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE);
+        assert!(!is_image_eligible(&placed_uav, 64 * 1024, true, true));
+        let committed_uav = good.usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE);
+        assert!(is_image_eligible(&committed_uav, 64 * 1024, true, true));
     }
 
     #[test]

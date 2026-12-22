@@ -5,10 +5,12 @@ use vkpager_core::PoolId;
 
 /// Sparse page size (64 KiB, matches Vulkan standard sparse block size).
 pub const PAGE_SIZE: u64 = 65_536;
-/// Number of 64 KiB pages per backing slab (16 MiB).
+/// Number of 64 KiB pages per VRAM backing slab (16 MiB).
 pub const PAGES_PER_SLAB: u32 = 256;
-/// Byte size of one backing slab (16 MiB).
+/// Byte size of one VRAM backing slab (16 MiB).
 pub const SLAB_SIZE: u64 = PAGE_SIZE * PAGES_PER_SLAB as u64;
+/// Number of 64 KiB pages per host-RAM backing slab (64 MiB = 32 × 2 MiB huge pages).
+pub const HOST_PAGES_PER_SLAB: u32 = 1024;
 
 /// Chosen memory types that support sparse binding for eligible resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,19 +324,25 @@ pub struct Slab {
 
 struct PoolSlabs {
     memory_type: u32,
+    pages_per_slab: u32,
     with_copy_buffer: bool,
     slabs: Vec<Option<Slab>>,
     busy: Vec<PageBusy>,
 }
 
 impl PoolSlabs {
-    fn new(memory_type: u32, with_copy_buffer: bool) -> Self {
+    fn new(memory_type: u32, pages_per_slab: u32, with_copy_buffer: bool) -> Self {
         Self {
             memory_type,
+            pages_per_slab: pages_per_slab.max(1),
             with_copy_buffer,
             slabs: Vec::new(),
             busy: Vec::new(),
         }
+    }
+
+    fn slab_size(&self) -> u64 {
+        u64::from(self.pages_per_slab) * PAGE_SIZE
     }
 
     fn busy_of(&self, page: u32) -> PageBusy {
@@ -356,8 +364,9 @@ impl PoolSlabs {
         fp: &ash::DeviceFnV1_0,
         page: u32,
     ) -> Result<(Slab, u64), vk::Result> {
-        let slab_idx = (page / PAGES_PER_SLAB) as usize;
-        let offset = u64::from(page % PAGES_PER_SLAB) * PAGE_SIZE;
+        let slab_idx = (page / self.pages_per_slab) as usize;
+        let offset = u64::from(page % self.pages_per_slab) * PAGE_SIZE;
+        let slab_bytes = self.slab_size();
         if self.slabs.len() <= slab_idx {
             self.slabs.resize(slab_idx + 1, None);
         }
@@ -366,7 +375,7 @@ impl PoolSlabs {
         }
 
         let alloc = vk::MemoryAllocateInfo::default()
-            .allocation_size(SLAB_SIZE)
+            .allocation_size(slab_bytes)
             .memory_type_index(self.memory_type);
         let mut memory = vk::DeviceMemory::null();
         // SAFETY: valid device and allocate info.
@@ -377,7 +386,7 @@ impl PoolSlabs {
 
         let copy_buffer = if self.with_copy_buffer {
             let buf_info = vk::BufferCreateInfo::default()
-                .size(SLAB_SIZE)
+                .size(slab_bytes)
                 .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
             let mut buf = vk::Buffer::null();
@@ -389,7 +398,7 @@ impl PoolSlabs {
                 return Err(res);
             }
 
-            // SAFETY: binding offset 0 to a 16 MiB slab matches buffer requirements.
+            // SAFETY: binding offset 0 to a freshly allocated slab matches buffer requirements.
             let res = unsafe { (fp.bind_buffer_memory)(device, buf, memory, 0) };
             if res != vk::Result::SUCCESS {
                 // SAFETY: cleaning up on bind failure.
@@ -423,6 +432,7 @@ impl PoolSlabs {
         cur_app: u64,
         cur_mig: u64,
     ) -> usize {
+        let pps = self.pages_per_slab;
         let mut live = self.slabs.iter().filter(|s| s.is_some()).count();
         let mut freed = 0usize;
         for idx in (0..self.slabs.len()).rev() {
@@ -432,11 +442,11 @@ impl PoolSlabs {
             if self.slabs[idx].is_none() {
                 continue;
             }
-            let start = (idx as u32).saturating_mul(PAGES_PER_SLAB);
-            if !tiering.is_range_free(pool, start, PAGES_PER_SLAB) {
+            let start = (idx as u32).saturating_mul(pps);
+            if !tiering.is_range_free(pool, start, pps) {
                 continue;
             }
-            let gpu_idle = (start..start.saturating_add(PAGES_PER_SLAB)).all(|p| {
+            let gpu_idle = (start..start.saturating_add(pps)).all(|p| {
                 let b = self.busy_of(p);
                 b.app_serial <= cur_app && b.mig_serial <= cur_mig
             });
@@ -480,14 +490,26 @@ pub struct SlabArena {
 }
 
 impl SlabArena {
-    /// Creates an empty slab arena using the probed sparse memory types.
+    /// Creates an empty slab arena using 16 MiB VRAM slabs and 64 MiB host-RAM
+    /// slabs (falling back to 16 MiB host slabs only for tiny synthetic pools).
     #[must_use]
-    pub fn new(types: &SparseMemoryTypes) -> Self {
+    pub fn new(types: &SparseMemoryTypes, host_limit_pages: u64) -> Self {
+        let host_pps = if host_limit_pages >= u64::from(HOST_PAGES_PER_SLAB) * 2 {
+            HOST_PAGES_PER_SLAB
+        } else {
+            PAGES_PER_SLAB
+        };
         Self {
-            vram: PoolSlabs::new(types.vram_type, types.sparse_buffers),
-            host: PoolSlabs::new(types.host_type, types.sparse_buffers),
+            vram: PoolSlabs::new(types.vram_type, PAGES_PER_SLAB, types.sparse_buffers),
+            host: PoolSlabs::new(types.host_type, host_pps, types.sparse_buffers),
             vram_type: types.vram_type,
         }
+    }
+
+    /// Byte size of one host-RAM backing slab (64 MiB in normal workloads).
+    #[must_use]
+    pub fn host_slab_size(&self) -> u64 {
+        self.host.slab_size()
     }
 
     /// Ensures the backing slab for `(pool, page)` exists and returns
@@ -517,12 +539,9 @@ impl SlabArena {
             PoolId::Vram => &self.vram,
             PoolId::Host => &self.host,
         };
-        let slab = target
-            .slabs
-            .get((page / PAGES_PER_SLAB) as usize)
-            .copied()
-            .flatten()?;
-        Some((slab, u64::from(page % PAGES_PER_SLAB) * PAGE_SIZE))
+        let pps = target.pages_per_slab;
+        let slab = target.slabs.get((page / pps) as usize).copied().flatten()?;
+        Some((slab, u64::from(page % pps) * PAGE_SIZE))
     }
 
     /// Returns the recorded busy serials for `(pool, page)`.
@@ -599,13 +618,13 @@ impl SlabArena {
     /// Total bytes backed by allocated VRAM slabs.
     #[must_use]
     pub fn vram_allocated_bytes(&self) -> u64 {
-        self.vram.slabs.iter().filter(|s| s.is_some()).count() as u64 * SLAB_SIZE
+        self.vram.slabs.iter().filter(|s| s.is_some()).count() as u64 * self.vram.slab_size()
     }
 
     /// Total bytes backed by allocated host-RAM slabs.
     #[must_use]
     pub fn host_allocated_bytes(&self) -> u64 {
-        self.host.slabs.iter().filter(|s| s.is_some()).count() as u64 * SLAB_SIZE
+        self.host.slabs.iter().filter(|s| s.is_some()).count() as u64 * self.host.slab_size()
     }
 
     /// Frees upper empty VRAM slabs whose pages are free in `tiering` and no

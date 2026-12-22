@@ -116,6 +116,16 @@ unsafe fn try_create(
         });
         let device_key = ffi::dispatch_key(vk::Handle::as_raw(handle) as usize);
         let (tier, budget_prober) = crate::memory::build_tier(&instance, physical_device);
+        if let Some(t) = &tier {
+            if let Some(imp) = crate::memory::HostHugeImporter::probe(
+                &instance,
+                physical_device,
+                handle,
+                next_gdpa,
+            ) {
+                t.set_huge_importer(imp);
+            }
+        }
         let next = crate::memory::resolve_next(next_gdpa, handle);
         let sparse = match (&used_caps, &tier) {
             (Some(caps), Some(t)) => crate::sparse::SparseEngine::new(
@@ -209,6 +219,10 @@ pub unsafe extern "system" fn destroy_device(
             }
             // SAFETY: forwarding to the next layer's destroy function.
             unsafe { (data.fp.destroy_device)(device, allocator) };
+            if let Some(tier) = &data.tier {
+                // SAFETY: device has been destroyed; unmap any leftover imported 2 MiB host regions.
+                unsafe { tier.drain_huge_mappings() };
+            }
             log::info!("device destroyed");
         }
     });

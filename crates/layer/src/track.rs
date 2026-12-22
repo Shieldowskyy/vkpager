@@ -629,7 +629,9 @@ pub unsafe extern "system" fn create_image(
                     .create_image(raw_img, (*info).usage.as_raw(), pinned);
                 if (*info).flags.contains(vk::ImageCreateFlags::ALIAS) {
                     if let Some(s) = d.sparse.as_ref() {
-                        s.note_aliasing_image(raw_img);
+                        if !s.is_sparse_image(raw_img) {
+                            s.note_aliasing_image(raw_img);
+                        }
                     }
                 }
             }
@@ -1119,6 +1121,71 @@ cmd_hook!(cmd_bind_descriptor_buffers_ext, CmdBindDescriptorBuffersEXT, vk::PFN_
 |t, c| {
     if buffer_count > 0 {
         t.tracker.cmd_uses_descriptor_buffer(c);
+    }
+});
+
+hook!(get_descriptor_ext, GetDescriptorEXT, vk::PFN_vkGetDescriptorEXT,
+(device: vk::Device, info: *const vk::DescriptorGetInfoEXT<'_>, data_size: usize, descriptor: *mut c_void),
+|d, t| {
+    if info.is_null() {
+        return;
+    }
+    // SAFETY: `info` is valid for the call; union field matches `info.ty`.
+    unsafe {
+        let i = &*info;
+        let img_info_ptr = match i.ty {
+            vk::DescriptorType::SAMPLED_IMAGE => i.data.p_sampled_image,
+            vk::DescriptorType::COMBINED_IMAGE_SAMPLER => i.data.p_combined_image_sampler,
+            vk::DescriptorType::STORAGE_IMAGE => i.data.p_storage_image,
+            vk::DescriptorType::INPUT_ATTACHMENT => i.data.p_input_attachment_image,
+            _ => std::ptr::null(),
+        };
+        if !img_info_ptr.is_null() {
+            let view_raw = (*img_info_ptr).image_view.as_raw();
+            if view_raw != 0 {
+                if let Some(range) = t.tracker.image_view_range(view_raw) {
+                    if let Some(sparse) = d.sparse.as_ref() {
+                        sparse.note_descriptor_image(range.image);
+                    }
+                }
+            }
+        }
+    }
+});
+
+hook!(create_acceleration_structure_khr, CreateAccelerationStructureKHR, vk::PFN_vkCreateAccelerationStructureKHR,
+(device: vk::Device, info: *const vk::AccelerationStructureCreateInfoKHR<'_>, alloc: Alloc<'_>, out: *mut vk::AccelerationStructureKHR) -> vk::Result, ERR,
+|d, t, res| {
+    if res == OK && !info.is_null() && !out.is_null() {
+        // SAFETY: `info` and `out` are valid after a successful create call.
+        unsafe {
+            t.tracker.create_accel_struct((*out).as_raw(), (*info).buffer.as_raw());
+        }
+    }
+});
+
+hook!(destroy_acceleration_structure_khr, DestroyAccelerationStructureKHR, vk::PFN_vkDestroyAccelerationStructureKHR,
+(device: vk::Device, accel: vk::AccelerationStructureKHR, alloc: Alloc<'_>),
+|d, t| {
+    if accel.as_raw() != 0 {
+        t.tracker.destroy_accel_struct(accel.as_raw());
+    }
+});
+
+cmd_hook!(cmd_build_acceleration_structures_khr, CmdBuildAccelerationStructuresKHR, vk::PFN_vkCmdBuildAccelerationStructuresKHR,
+(info_count: u32, infos: *const vk::AccelerationStructureBuildGeometryInfoKHR<'_>, build_range_infos: *const *const vk::AccelerationStructureBuildRangeInfoKHR),
+|t, c| {
+    // SAFETY: `infos` has `info_count` valid entries.
+    unsafe {
+        for b in slice(infos, info_count) {
+            for accel in [b.src_acceleration_structure, b.dst_acceleration_structure] {
+                if accel.as_raw() != 0 {
+                    if let Some(buf_raw) = t.tracker.accel_struct_buffer(accel.as_raw()) {
+                        t.tracker.cmd_ref(c, Ref::Buffer(buf_raw));
+                    }
+                }
+            }
+        }
     }
 });
 
@@ -1657,6 +1724,10 @@ table! {
     CmdPushDescriptorSetWithTemplate => "vkCmdPushDescriptorSetWithTemplate" => cmd_push_descriptor_set_with_template,
     CmdPushDescriptorSetWithTemplateKHR => "vkCmdPushDescriptorSetWithTemplateKHR" => cmd_push_descriptor_set_with_template_khr,
     CmdBindDescriptorBuffersEXT => "vkCmdBindDescriptorBuffersEXT" => cmd_bind_descriptor_buffers_ext,
+    GetDescriptorEXT => "vkGetDescriptorEXT" => get_descriptor_ext,
+    CreateAccelerationStructureKHR => "vkCreateAccelerationStructureKHR" => create_acceleration_structure_khr,
+    DestroyAccelerationStructureKHR => "vkDestroyAccelerationStructureKHR" => destroy_acceleration_structure_khr,
+    CmdBuildAccelerationStructuresKHR => "vkCmdBuildAccelerationStructuresKHR" => cmd_build_acceleration_structures_khr,
     CmdBindVertexBuffers => "vkCmdBindVertexBuffers" => cmd_bind_vertex_buffers,
     CmdBindVertexBuffers2 => "vkCmdBindVertexBuffers2" => cmd_bind_vertex_buffers2,
     CmdBindIndexBuffer => "vkCmdBindIndexBuffer" => cmd_bind_index_buffer,

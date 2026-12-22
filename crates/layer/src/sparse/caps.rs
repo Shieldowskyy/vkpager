@@ -23,6 +23,9 @@ pub struct SparseCaps {
     pub sparse_images_3d: bool,
     /// Whether `VK_KHR_timeline_semaphore` must be added to enabled extensions.
     pub add_timeline_ext: bool,
+    /// Whether `VK_EXT_external_memory_host` is supported and should be enabled
+    /// for 2 MiB HugePage host buffer imports.
+    pub add_ext_mem_host: bool,
     /// Whether the application enabled `VK_EXT_descriptor_buffer` on this device.
     pub has_descriptor_buffer: bool,
     /// Planned private queue slots for transfer and sparse binding.
@@ -261,13 +264,21 @@ pub fn detect(
     let core_12 =
         instance.api_version >= vk::API_VERSION_1_2 && props.api_version >= vk::API_VERSION_1_2;
     // SAFETY: valid instance and physical device.
-    let has_khr_ext = unsafe { instance.instance.enumerate_device_extension_properties(pd) }
-        .is_ok_and(|exts| {
-            exts.iter().any(|e| {
-                e.extension_name_as_c_str()
-                    .is_ok_and(|n| n == ash::khr::timeline_semaphore::NAME)
-            })
-        });
+    let (has_khr_ext, has_ext_mem_host) =
+        unsafe { instance.instance.enumerate_device_extension_properties(pd) }.map_or(
+            (false, false),
+            |exts| {
+                let tl = exts.iter().any(|e| {
+                    e.extension_name_as_c_str()
+                        .is_ok_and(|n| n == ash::khr::timeline_semaphore::NAME)
+                });
+                let host = exts.iter().any(|e| {
+                    e.extension_name_as_c_str()
+                        .is_ok_and(|n| n == ash::ext::external_memory_host::NAME)
+                });
+                (tl, host)
+            },
+        );
     if !core_12 && !has_khr_ext {
         log::info!("device lacks timeline semaphore support; falling back to tier");
         return None;
@@ -296,6 +307,7 @@ pub fn detect(
         sparse_images,
         sparse_images_3d,
         add_timeline_ext: has_khr_ext,
+        add_ext_mem_host: has_ext_mem_host,
         has_descriptor_buffer,
         queues,
     })
@@ -465,6 +477,15 @@ pub unsafe fn create_augmented_device(
         });
         if !already {
             exts.push(ash::khr::timeline_semaphore::NAME.as_ptr());
+        }
+    }
+    if caps.add_ext_mem_host {
+        let already = exts.iter().any(|&p| {
+            // SAFETY: extension names are valid NUL-terminated C strings.
+            !p.is_null() && unsafe { CStr::from_ptr(p) } == ash::ext::external_memory_host::NAME
+        });
+        if !already {
+            exts.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
     }
 

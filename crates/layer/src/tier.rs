@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -12,7 +13,7 @@ use parking_lot::Mutex;
 use vkpager_core::Budget;
 
 use crate::config::LayerConfig;
-use crate::memory::BudgetProber;
+use crate::memory::{BudgetProber, HostHugeImporter};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -113,10 +114,13 @@ pub fn sum_vram_limit_bytes(
 /// Per-device tiering state.
 pub struct Tier {
     fallback_type: u32,
+    host_visible_mask: u32,
+    device_only_fallback: Option<u32>,
     pure_device_local_mask: u32,
     kinds: Vec<Kind>,
     incompatible: AtomicBool,
     prober: Mutex<Option<(BudgetProber, Instant)>>,
+    huge_importer: OnceLock<HostHugeImporter>,
     state: Mutex<State>,
 }
 
@@ -147,6 +151,35 @@ fn pick_fallback(props: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
         best.get_or_insert(i);
     }
     best
+}
+
+fn host_visible_fallback_mask(props: &vk::PhysicalDeviceMemoryProperties) -> u32 {
+    let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let mut mask = 0u32;
+    for i in 0..props.memory_type_count.min(32) {
+        let t = props.memory_types[i as usize];
+        let heap_flags = props.memory_heaps[t.heap_index as usize].flags;
+        if has(t.property_flags, want)
+            && !has(t.property_flags, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            && !heap_flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        {
+            mask |= 1u32 << i;
+        }
+    }
+    mask
+}
+
+/// Picks an optional non-`DEVICE_LOCAL`, non-`HOST_VISIBLE` host memory type
+/// (e.g. NVIDIA `memoryTypes[0]` with `propertyFlags == 0` on the system-RAM
+/// heap), used to spill non-sparse `IMAGE_TILING_OPTIMAL` images on VRAM OOM.
+fn pick_device_only_fallback(props: &vk::PhysicalDeviceMemoryProperties) -> Option<u32> {
+    (0..props.memory_type_count).find(|&i| {
+        let t = props.memory_types[i as usize];
+        let heap_flags = props.memory_heaps[t.heap_index as usize].flags;
+        !has(t.property_flags, vk::MemoryPropertyFlags::DEVICE_LOCAL)
+            && !has(t.property_flags, vk::MemoryPropertyFlags::HOST_VISIBLE)
+            && !heap_flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+    })
 }
 
 impl Tier {
@@ -181,6 +214,8 @@ impl Tier {
             return None;
         }
         let fallback_type = pick_fallback(props)?;
+        let host_visible_mask = host_visible_fallback_mask(props);
+        let device_only_fallback = pick_device_only_fallback(props);
         let fallback_flags = props.memory_types[fallback_type as usize].property_flags;
         let ram = ram_bytes?;
         let mut kinds = Vec::new();
@@ -235,10 +270,13 @@ impl Tier {
         let host_limit = (ram as f64 * cfg.host_fraction) as u64;
         Some(Self {
             fallback_type,
+            host_visible_mask,
+            device_only_fallback,
             pure_device_local_mask: mask,
             kinds,
             incompatible: AtomicBool::new(false),
             prober: Mutex::new(None),
+            huge_importer: OnceLock::new(),
             state: Mutex::new(State {
                 vram,
                 heap_sizes,
@@ -246,6 +284,40 @@ impl Tier {
                 records: HashMap::new(),
             }),
         })
+    }
+
+    /// Attaches an optional `VK_EXT_external_memory_host` 2 MiB HugePage importer.
+    pub fn set_huge_importer(&self, importer: HostHugeImporter) {
+        let _ = self.huge_importer.set(importer);
+    }
+
+    /// Returns the attached 2 MiB HugePage host memory importer, if supported.
+    #[must_use]
+    pub fn huge_importer(&self) -> Option<&HostHugeImporter> {
+        self.huge_importer.get()
+    }
+
+    /// Unmaps any 2 MiB HugePage host region associated with `raw_handle`.
+    ///
+    /// # Safety
+    /// Must only be called AFTER the Vulkan driver's `vkFreeMemory` has returned
+    /// for `raw_handle`.
+    pub unsafe fn post_free_driver_memory(&self, raw_handle: u64) {
+        if let Some(imp) = self.huge_importer.get() {
+            // SAFETY: caller guarantees driver already freed/unpinned `raw_handle`.
+            unsafe { imp.on_free_driver_memory(raw_handle) };
+        }
+    }
+
+    /// Unmaps any leftover 2 MiB HugePage regions after `vkDestroyDevice` returns.
+    ///
+    /// # Safety
+    /// Must only be called AFTER `vkDestroyDevice` has returned.
+    pub unsafe fn drain_huge_mappings(&self) {
+        if let Some(imp) = self.huge_importer.get() {
+            // SAFETY: device has already been destroyed.
+            unsafe { imp.drain_unfreed() };
+        }
     }
 
     /// Attaches a live `VK_EXT_memory_budget` prober for periodic refreshes
@@ -313,10 +385,40 @@ impl Tier {
         self.state.lock().vram.keys().copied().collect()
     }
 
-    /// Memory type index used for spilled allocations.
+    /// Memory type index used for spilled host-visible allocations.
     #[must_use]
     pub fn fallback_type(&self) -> u32 {
         self.fallback_type
+    }
+
+    /// Bitmask of all non-`DEVICE_LOCAL` `HOST_VISIBLE | HOST_COHERENT` memory types.
+    #[must_use]
+    pub fn host_visible_mask(&self) -> u32 {
+        self.host_visible_mask
+    }
+
+    /// Optional non-`HOST_VISIBLE` host-RAM memory type index (e.g. NVIDIA
+    /// `memoryTypes[0]`) usable by non-sparse `IMAGE_TILING_OPTIMAL` images.
+    #[cfg(test)]
+    #[must_use]
+    pub fn device_only_fallback_type(&self) -> Option<u32> {
+        self.device_only_fallback
+    }
+
+    /// Chooses a compatible host-RAM fallback type from `req_type_bits`,
+    /// preferring `fallback_type` (`HOST_VISIBLE | HOST_COHERENT`) and falling
+    /// back to `device_only_fallback` for optimal-tiling images.
+    #[must_use]
+    pub fn pick_host_type_for_bits(&self, req_type_bits: u32) -> Option<u32> {
+        if self.fallback_type < 32 && (req_type_bits & (1u32 << self.fallback_type)) != 0 {
+            return Some(self.fallback_type);
+        }
+        if let Some(dev_host) = self.device_only_fallback {
+            if dev_host < 32 && (req_type_bits & (1u32 << dev_host)) != 0 {
+                return Some(dev_host);
+            }
+        }
+        None
     }
 
     /// Whether `memory_type` is pure `DEVICE_LOCAL` (not `HOST_VISIBLE`).
@@ -325,6 +427,16 @@ impl Tier {
         matches!(
             self.kinds.get(memory_type as usize),
             Some(Kind::PureDeviceLocal { .. })
+        )
+    }
+
+    /// Whether `memory_type` is a Resizable BAR type (`DEVICE_LOCAL | HOST_VISIBLE`
+    /// sharing the primary VRAM heap).
+    #[must_use]
+    pub fn is_rebar_device_local(&self, memory_type: u32) -> bool {
+        matches!(
+            self.kinds.get(memory_type as usize),
+            Some(Kind::RebarDeviceLocal { .. })
         )
     }
 
@@ -674,5 +786,28 @@ mod tests {
         assert_eq!(t.admit(2, 200 * MIB, true), Admission::Spill(0));
         // Cached ReBAR is still accounted against VRAM, never spilled.
         assert_eq!(t.admit(4, 100 * MIB, true), Admission::Vram(0));
+        assert!(t.is_rebar_device_local(2));
+        assert!(t.is_rebar_device_local(4));
+        assert!(!t.is_rebar_device_local(0));
+    }
+
+    #[test]
+    fn picks_device_only_host_fallback_for_optimal_images() {
+        let mut props = discrete_gpu();
+        // Add NVIDIA-style memoryTypes[4]: heapIndex = 1 (host RAM), propertyFlags = 0.
+        props.memory_types[4] = vk::MemoryType {
+            property_flags: vk::MemoryPropertyFlags::empty(),
+            heap_index: 1,
+        };
+        props.memory_type_count = 5;
+
+        let t = Tier::plan(&cfg(0.5), &props, &[], Some(4000 * MIB)).unwrap();
+        assert_eq!(t.device_only_fallback_type(), Some(4));
+        // Buffers allow type 0 (VRAM) and type 1 (HOST_VISIBLE fallback).
+        assert_eq!(t.pick_host_type_for_bits(0b00011), Some(1));
+        // Non-sparse OPTIMAL images on NVIDIA allow only type 0 (VRAM) and type 4 (device-only host RAM).
+        assert_eq!(t.pick_host_type_for_bits(0b10001), Some(4));
+        // VRAM-only mask returns None.
+        assert_eq!(t.pick_host_type_for_bits(0b00001), None);
     }
 }

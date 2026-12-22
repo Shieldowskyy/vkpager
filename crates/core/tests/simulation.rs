@@ -92,6 +92,27 @@ fn pinned_allocation_evicts_others_or_fails_cleanly() {
 }
 
 #[test]
+fn evict_vram_pages_spares_higher_priority_storage_and_geometry_first() {
+    let mut t = manager(100, 100);
+    let (storage_cache, _) = t
+        .allocate(40 * PAGE, ResourceClass::GeometryBuffer)
+        .unwrap();
+    let (sampled_tex, _) = t.allocate(60 * PAGE, ResourceClass::Texture).unwrap();
+    t.begin_submit(1).unwrap();
+    t.touch(storage_cache).unwrap();
+    t.touch(sampled_tex).unwrap();
+    // Advance to submit 2 so neither allocation is protected by the current submit.
+    t.begin_submit(2).unwrap();
+
+    let moves = t.evict_vram_pages(50);
+    assert_eq!(moves.len(), 50);
+    // All 50 evicted pages come from `Texture` (rank 1), leaving `GeometryBuffer` (rank 2) 100% in VRAM.
+    assert_eq!(t.residency(storage_cache).unwrap(), (40, 0));
+    assert_eq!(t.residency(sampled_tex).unwrap(), (10, 50));
+    t.check_invariants().unwrap();
+}
+
+#[test]
 fn split_and_merge_preserve_pages() {
     let mut t = manager(100, 100);
     let (id, _) = t

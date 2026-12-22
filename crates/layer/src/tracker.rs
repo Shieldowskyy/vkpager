@@ -169,13 +169,20 @@ fn stronger(a: Option<ResourceClass>, b: ResourceClass) -> ResourceClass {
 }
 
 const BUFFER_USAGE_TRANSFER_SRC: u32 = 0x1;
+const BUFFER_USAGE_SHADER_BINDING_TABLE_KHR: u32 = 0x0400;
 const BUFFER_USAGE_SHADER_DEVICE_ADDRESS: u32 = 0x2_0000;
+const BUFFER_USAGE_ACCEL_BUILD_INPUT_KHR: u32 = 0x8_0000;
+const BUFFER_USAGE_ACCEL_STORAGE_KHR: u32 = 0x20_0000;
+const BUFFER_USAGE_PINNED_MASK: u32 = BUFFER_USAGE_SHADER_DEVICE_ADDRESS
+    | BUFFER_USAGE_SHADER_BINDING_TABLE_KHR
+    | BUFFER_USAGE_ACCEL_BUILD_INPUT_KHR
+    | BUFFER_USAGE_ACCEL_STORAGE_KHR;
 const IMAGE_USAGE_ATTACHMENT_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 const MAX_SECONDARY_DEPTH: usize = 4;
 
-/// Class of a buffer by usage; `None` means it must be pinned.
+/// Class of a buffer by usage; `Pinned` for device-address and ray-tracing BVH/SBT buffers.
 fn buffer_class(usage: u32) -> ResourceClass {
-    if usage & BUFFER_USAGE_SHADER_DEVICE_ADDRESS != 0 {
+    if usage & BUFFER_USAGE_PINNED_MASK != 0 {
         ResourceClass::Pinned
     } else if usage == BUFFER_USAGE_TRANSFER_SRC {
         ResourceClass::Staging
@@ -201,6 +208,7 @@ pub struct Tracker {
     image_view_ranges: RwLock<HashMap<u64, ImageViewRange>>,
     framebuffers: RwLock<HashMap<u64, Vec<u64>>>,
     render_passes: RwLock<HashMap<u64, Vec<i32>>>,
+    accel_structs: RwLock<HashMap<u64, u64>>,
     sets: RwLock<HashMap<u64, Mutex<SetRec>>>,
     pool_sets: Mutex<HashMap<u64, Vec<u64>>>,
     templates: RwLock<HashMap<u64, Vec<TemplateEntry>>>,
@@ -370,6 +378,25 @@ impl Tracker {
     /// Forgets a render pass.
     pub fn destroy_render_pass(&self, pass: u64) {
         self.render_passes.write().remove(&pass);
+    }
+
+    /// Registers a `VkAccelerationStructureKHR` and pins its backing `VkBuffer`.
+    pub fn create_accel_struct(&self, accel: u64, buffer: u64) {
+        if buffer != 0 {
+            self.pin_buffer(buffer);
+            self.accel_structs.write().insert(accel, buffer);
+        }
+    }
+
+    /// Forgets a destroyed `VkAccelerationStructureKHR`.
+    pub fn destroy_accel_struct(&self, accel: u64) {
+        self.accel_structs.write().remove(&accel);
+    }
+
+    /// Backing `VkBuffer` of a `VkAccelerationStructureKHR`, if known.
+    #[must_use]
+    pub fn accel_struct_buffer(&self, accel: u64) -> Option<u64> {
+        self.accel_structs.read().get(&accel).copied()
     }
 
     /// Per-attachment `finalLayout` raw values of a render pass, if known.
@@ -1047,5 +1074,25 @@ mod tests {
         assert!(t.image_view_range(30).is_none());
         t.destroy_render_pass(5);
         assert!(t.render_pass_final_layouts(5).is_empty());
+    }
+
+    #[test]
+    fn ray_tracing_buffers_and_accel_structs_are_pinned_and_tracked() {
+        let t = Tracker::default();
+        t.on_allocate(100, 65_536, false);
+        t.create_buffer(10, BUFFER_USAGE_ACCEL_STORAGE_KHR, false);
+        t.bind_buffer(10, 100);
+        t.create_accel_struct(900, 10);
+        assert_eq!(t.accel_struct_buffer(900), Some(10));
+
+        t.alloc_cmds(1, &[70]);
+        t.cmd_ref(70, Ref::Buffer(t.accel_struct_buffer(900).unwrap()));
+        let access = t.submit(&[70]);
+        assert_eq!(access.buffers, vec![10]);
+        assert_eq!(access.memories.len(), 1);
+        assert_eq!(access.memories[0].class, ResourceClass::Pinned);
+
+        t.destroy_accel_struct(900);
+        assert!(t.accel_struct_buffer(900).is_none());
     }
 }
