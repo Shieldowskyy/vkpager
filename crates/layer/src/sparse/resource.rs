@@ -444,11 +444,13 @@ mod tests {
         assert!(is_image_eligible(&bc7, 64 * 1024, true, true));
 
         // 3D volumetric texture (64x64x64 RGBA8 = 1 MiB) requires allow_3d.
-        let vol = good.image_type(vk::ImageType::TYPE_3D).extent(vk::Extent3D {
-            width: 64,
-            height: 64,
-            depth: 64,
-        });
+        let vol = good
+            .image_type(vk::ImageType::TYPE_3D)
+            .extent(vk::Extent3D {
+                width: 64,
+                height: 64,
+                depth: 64,
+            });
         assert!(!is_image_eligible(&vol, 1024 * 1024, true, false));
         assert!(is_image_eligible(&vol, 1024 * 1024, false, true));
 
@@ -516,32 +518,32 @@ mod tests {
             },
         );
         assert_eq!(blocks.len(), 5);
-        assert_eq!(blocks[0].offset, vk::Offset3D { x: 0, y: 0, z: 0 });
-        assert_eq!(
-            blocks[0].extent,
-            vk::Extent3D {
-                width: 32,
-                height: 32,
-                depth: 16,
-            }
+        assert!(blocks[0].offset == vk::Offset3D { x: 0, y: 0, z: 0 });
+        assert!(
+            blocks[0].extent
+                == vk::Extent3D {
+                    width: 32,
+                    height: 32,
+                    depth: 16,
+                }
         );
-        assert_eq!(blocks[3].offset, vk::Offset3D { x: 32, y: 0, z: 16 });
-        assert_eq!(
-            blocks[3].extent,
-            vk::Extent3D {
-                width: 16,
-                height: 32,
-                depth: 8,
-            }
+        assert!(blocks[3].offset == vk::Offset3D { x: 32, y: 0, z: 16 });
+        assert!(
+            blocks[3].extent
+                == vk::Extent3D {
+                    width: 16,
+                    height: 32,
+                    depth: 8,
+                }
         );
         assert_eq!(blocks[4].mip_level, 1);
-        assert_eq!(
-            blocks[4].extent,
-            vk::Extent3D {
-                width: 24,
-                height: 16,
-                depth: 12,
-            }
+        assert!(
+            blocks[4].extent
+                == vk::Extent3D {
+                    width: 24,
+                    height: 16,
+                    depth: 12,
+                }
         );
     }
 }

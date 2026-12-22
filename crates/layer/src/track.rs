@@ -21,9 +21,7 @@ use crate::guard::{guard, guard_opt};
 use crate::memory::{cast_fn, device_data_for};
 use crate::registry::DeviceData;
 use crate::tier::{Pool, Tier};
-use crate::tracker::{
-    ImageViewRange, LayoutTransition, Ref, SubmitAccess, TemplateEntry, Tracker,
-};
+use crate::tracker::{ImageViewRange, LayoutTransition, Ref, SubmitAccess, TemplateEntry, Tracker};
 
 /// Submits between two debug-level statistics lines.
 const STATS_EVERY: u64 = 256;
@@ -1117,12 +1115,12 @@ cmd_hook!(cmd_push_descriptor_set_with_template_khr, CmdPushDescriptorSetWithTem
     (template: vk::DescriptorUpdateTemplate, layout: vk::PipelineLayout, set: u32, data: *const c_void),
     |t, c| { unsafe { apply_push_template(t, c, template.as_raw(), data) } });
 cmd_hook!(cmd_bind_descriptor_buffers_ext, CmdBindDescriptorBuffersEXT, vk::PFN_vkCmdBindDescriptorBuffersEXT,
-    (buffer_count: u32, infos: *const vk::DescriptorBufferBindingInfoEXT<'_>),
-    |t, c| {
-        if buffer_count > 0 {
-            t.tracker.cmd_uses_descriptor_buffer(c);
-        }
-    });
+(buffer_count: u32, infos: *const vk::DescriptorBufferBindingInfoEXT<'_>),
+|t, c| {
+    if buffer_count > 0 {
+        t.tracker.cmd_uses_descriptor_buffer(c);
+    }
+});
 
 unsafe fn bind_vertex(t: &Track, c: u64, buffers: *const vk::Buffer, n: u32) {
     // SAFETY: `n` valid buffers.
@@ -1323,8 +1321,15 @@ cmd_hook!(cmd_begin_render_pass2, CmdBeginRenderPass2, vk::PFN_vkCmdBeginRenderP
     (info: *const vk::RenderPassBeginInfo<'_>, sub: *const vk::SubpassBeginInfo<'_>), |t, c| { unsafe { begin_pass(t, c, info) } });
 cmd_hook!(cmd_begin_render_pass2_khr, CmdBeginRenderPass2KHR, vk::PFN_vkCmdBeginRenderPass2,
     (info: *const vk::RenderPassBeginInfo<'_>, sub: *const vk::SubpassBeginInfo<'_>), |t, c| { unsafe { begin_pass(t, c, info) } });
-cmd_hook!(cmd_end_render_pass, CmdEndRenderPass, vk::PFN_vkCmdEndRenderPass,
-    (), |t, c| { t.tracker.cmd_end_pass_layouts(c); });
+cmd_hook!(
+    cmd_end_render_pass,
+    CmdEndRenderPass,
+    vk::PFN_vkCmdEndRenderPass,
+    (),
+    |t, c| {
+        t.tracker.cmd_end_pass_layouts(c);
+    }
+);
 cmd_hook!(cmd_end_render_pass2, CmdEndRenderPass2, vk::PFN_vkCmdEndRenderPass2,
     (sub: *const vk::SubpassEndInfo<'_>), |t, c| { t.tracker.cmd_end_pass_layouts(c); });
 cmd_hook!(cmd_end_render_pass2_khr, CmdEndRenderPass2KHR, vk::PFN_vkCmdEndRenderPass2,
@@ -1431,7 +1436,10 @@ unsafe fn record_barrier2(t: &Track, c: u64, dep: *const vk::DependencyInfo<'_>)
     // SAFETY: `dep` is a valid dependency info for the call.
     unsafe {
         let dep = &*dep;
-        for b in slice(dep.p_buffer_memory_barriers, dep.buffer_memory_barrier_count) {
+        for b in slice(
+            dep.p_buffer_memory_barriers,
+            dep.buffer_memory_barrier_count,
+        ) {
             if b.buffer.as_raw() != 0 {
                 buf!(t, c, b.buffer);
             }

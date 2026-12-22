@@ -1,0 +1,200 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - run: cargo xtask check
+
+  package:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            cli_target: x86_64-unknown-linux-musl
+            layer_rust_target: x86_64-unknown-linux-gnu
+            layer_zig_target: x86_64-unknown-linux-gnu.2.28
+          - arch: aarch64
+            cli_target: aarch64-unknown-linux-musl
+            layer_rust_target: aarch64-unknown-linux-gnu
+            layer_zig_target: aarch64-unknown-linux-gnu.2.28
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.cli_target }},${{ matrix.layer_rust_target }}
+
+      - name: Install cargo-zigbuild and Zig
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install cargo-zigbuild ziglang
+
+      - name: Build static CLI launcher (musl) and glibc-2.28 Vulkan layer
+        run: |
+          cargo zigbuild --release --locked -p vkpager --target ${{ matrix.cli_target }}
+          cargo zigbuild --release --locked -p vkpager-layer --target ${{ matrix.layer_zig_target }}
+
+      - name: Verify cross-distro binary portability
+        run: |
+          python3 - \
+            "target/${{ matrix.cli_target }}/release/vkpager" \
+            "target/${{ matrix.layer_rust_target }}/release/libvkpager_layer.so" \
+            "${{ matrix.arch }}" <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          cli_bin, layer_so, arch = sys.argv[1], sys.argv[2], sys.argv[3]
+
+          # 1. Launcher must be completely static (no PT_INTERP and no NEEDED shared libs).
+          prog_hdrs = subprocess.check_output(["readelf", "-l", cli_bin], text=True)
+          if "Requesting program interpreter" in prog_hdrs:
+              sys.exit(f"ERROR: {cli_bin} has a dynamic PT_INTERP header (expected static musl binary)")
+          dyn_cli = subprocess.check_output(["readelf", "-d", cli_bin], text=True)
+          if "(NEEDED)" in dyn_cli:
+              sys.exit(f"ERROR: {cli_bin} has dynamic NEEDED libraries:\n{dyn_cli}")
+
+          if arch == "x86_64":
+              ver_out = subprocess.check_output([cli_bin, "--version"], text=True).strip()
+              print("CLI smoke test:", ver_out)
+              if not ver_out.startswith("vkpager "):
+                  sys.exit(f"ERROR: unexpected --version output: {ver_out!r}")
+
+          # 2. Vulkan layer must export the required Vulkan-Loader entry points.
+          syms = subprocess.check_output(["readelf", "-Ws", "--dyn-syms", layer_so], text=True)
+          for required in (
+              "vkNegotiateLoaderLayerInterfaceVersion",
+              "vkGetInstanceProcAddr",
+              "vkGetDeviceProcAddr",
+          ):
+              if required not in syms:
+                  sys.exit(f"ERROR: {layer_so} does not export {required}")
+
+          # 3. Vulkan layer must only depend on base POSIX/LSB glibc libraries (no libvulkan, no libstdc++).
+          dyn_so = subprocess.check_output(["readelf", "-d", layer_so], text=True)
+          needed = set(re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dyn_so))
+          allowed = {
+              "libc.so.6",
+              "libpthread.so.0",
+              "libdl.so.2",
+              "libm.so.6",
+              "libgcc_s.so.1",
+              "ld-linux-x86-64.so.2",
+              "ld-linux-aarch64.so.1",
+          }
+          unexpected = needed - allowed
+          print("Layer NEEDED:", sorted(needed))
+          if unexpected:
+              sys.exit(f"ERROR: {layer_so} links non-portable libraries: {sorted(unexpected)}")
+
+          # 4. Maximum required GLIBC symbol version in .gnu.version_r must be <= 2.28.
+          ver_info = subprocess.check_output(["readelf", "-V", layer_so], text=True)
+          glibc_vers = {
+              tuple(int(x) for x in m.split("."))
+              for m in re.findall(r"GLIBC_([0-9.]+)", ver_info)
+          }
+          print("Layer required GLIBC versions:", sorted(glibc_vers))
+          too_new = sorted(v for v in glibc_vers if v > (2, 28))
+          if too_new:
+              sys.exit(f"ERROR: {layer_so} requires GLIBC > 2.28: {too_new}")
+          PY
+
+      - name: Assemble portable tarball
+        run: |
+          STAGE="dist/vkpager-linux-${{ matrix.arch }}"
+          mkdir -p "$STAGE/bin" "$STAGE/lib/vkpager"
+          cp "target/${{ matrix.cli_target }}/release/vkpager" "$STAGE/bin/vkpager"
+          cp "target/${{ matrix.layer_rust_target }}/release/libvkpager_layer.so" "$STAGE/lib/vkpager/libvkpager_layer.so"
+          cp scripts/install.sh "$STAGE/install.sh"
+          cp README.md LICENSE-MIT LICENSE-APACHE "$STAGE/"
+          chmod 0755 "$STAGE/bin/vkpager" "$STAGE/lib/vkpager/libvkpager_layer.so" "$STAGE/install.sh"
+          tar -C dist -czf "dist/vkpager-linux-${{ matrix.arch }}.tar.gz" "vkpager-linux-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.arch }}
+          path: dist/vkpager-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, package]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-staging
+          merge-multiple: true
+
+      - name: Prepare release assets and SHA256SUMS
+        run: |
+          cp scripts/install.sh release-staging/install.sh
+          chmod 0755 release-staging/install.sh
+          cd release-staging
+          sha256sum vkpager-linux-x86_64.tar.gz vkpager-linux-aarch64.tar.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Write release notes
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          cat > release-notes.md <<EOF
+          ## Quick Install (any modern Linux distro, no Rust/compiler needed)
+
+          \`\`\`bash
+          curl -fsSL https://github.com/${{ github.repository }}/releases/download/${TAG}/install.sh | sh
+          \`\`\`
+
+          *(Or always track the latest release: \`curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh\`)*
+
+          ### Steam Launch Options (single-player games only)
+          - **Prevent out-of-VRAM crashes:**
+            \`\`\`bash
+            \$HOME/.local/bin/vkpager %command%
+            \`\`\`
+          - **Bypass minimum-VRAM startup checks / unlock Ultra textures:**
+            \`\`\`bash
+            \$HOME/.local/bin/vkpager --report-vram-mb auto %command%
+            \`\`\`
+
+          ### Portability
+          - **\`vkpager\` CLI launcher:** statically linked (\`musl\`, zero dynamic dependencies — runs natively on Ubuntu, Debian, Fedora, Arch, CachyOS, Bazzite, SteamOS, openSUSE, NixOS, Void, Alpine).
+          - **\`libvkpager_layer.so\` Vulkan implicit layer:** built against **glibc 2.28** baseline with zero external dependencies beyond base \`libc\` (works across host distros, Steam Linux Runtime \`soldier\` / \`sniper\`, Proton / GE-Proton, Lutris, Heroic, and Flatpak).
+          - **Architectures:** \`x86_64\` and \`aarch64\`.
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: "vkpager ${{ github.event.inputs.tag || github.ref_name }}"
+          body_path: release-notes.md
+          files: |
+            release-staging/vkpager-linux-x86_64.tar.gz
+            release-staging/vkpager-linux-aarch64.tar.gz
+            release-staging/install.sh
+            release-staging/SHA256SUMS

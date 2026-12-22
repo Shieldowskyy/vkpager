@@ -35,7 +35,8 @@ struct Options {
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
     Help,
-    Run(Options),
+    Version,
+    Run(Box<Options>),
 }
 
 fn usage() -> &'static str {
@@ -59,6 +60,7 @@ Options:
   -q, --quiet                Suppress launcher banner and default layer log to warn
   --layer-lib <PATH>         Explicit path to libvkpager_layer.so
   --manifest-dir <DIR>       Directory for the generated vkpager_layer.json manifest
+  -V, --version              Print version information
   -h, --help                 Show this help text
 
 Examples:
@@ -113,6 +115,12 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
                 }
                 return Ok(Action::Help);
             }
+            "-V" | "--version" => {
+                if inline.is_some() {
+                    return Err(format!("option `{flag}` does not take a value"));
+                }
+                return Ok(Action::Version);
+            }
             "-q" | "--quiet" => {
                 if inline.is_some() {
                     return Err(format!("option `{flag}` does not take a value"));
@@ -153,7 +161,7 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
     if opts.command.is_empty() {
         return Err("missing command to launch (run `vkpager --help` for usage)".to_owned());
     }
-    Ok(Action::Run(opts))
+    Ok(Action::Run(Box::new(opts)))
 }
 
 fn canonical_or_self(path: PathBuf) -> PathBuf {
@@ -170,7 +178,10 @@ fn find_layer_library(
         if path.is_file() {
             return Ok(canonical_or_self(path.to_path_buf()));
         }
-        return Err(format!("--layer-lib path does not exist: {}", path.display()));
+        return Err(format!(
+            "--layer-lib path does not exist: {}",
+            path.display()
+        ));
     }
 
     if let Some(env_val) = env_override.filter(|v| !v.is_empty()) {
@@ -178,15 +189,23 @@ fn find_layer_library(
         if path.is_file() {
             return Ok(canonical_or_self(path));
         }
-        return Err(format!("VKPAGER_LAYER_LIB path does not exist: {}", path.display()));
+        return Err(format!(
+            "VKPAGER_LAYER_LIB path does not exist: {}",
+            path.display()
+        ));
     }
 
     let mut candidates = Vec::new();
-    if let Some(exe_dir) = exe_path.and_then(Path::parent) {
-        candidates.push(exe_dir.join(LAYER_FILENAME));
-        if let Some(prefix) = exe_dir.parent() {
-            candidates.push(prefix.join("lib").join(LAYER_FILENAME));
-            candidates.push(prefix.join("lib64").join(LAYER_FILENAME));
+    let resolved_exe = exe_path.map(|p| canonical_or_self(p.to_path_buf()));
+    for exe in [exe_path, resolved_exe.as_deref()].into_iter().flatten() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join(LAYER_FILENAME));
+            if let Some(prefix) = exe_dir.parent() {
+                candidates.push(prefix.join("lib/vkpager").join(LAYER_FILENAME));
+                candidates.push(prefix.join("lib64/vkpager").join(LAYER_FILENAME));
+                candidates.push(prefix.join("lib").join(LAYER_FILENAME));
+                candidates.push(prefix.join("lib64").join(LAYER_FILENAME));
+            }
         }
     }
     if let Some(dir) = cwd {
@@ -194,11 +213,17 @@ fn find_layer_library(
         candidates.push(dir.join("target/debug").join(LAYER_FILENAME));
     }
     for sys_dir in [
+        "/usr/local/lib/vkpager",
+        "/usr/local/lib64/vkpager",
         "/usr/local/lib",
         "/usr/local/lib64",
+        "/usr/lib/vkpager",
+        "/usr/lib64/vkpager",
         "/usr/lib",
         "/usr/lib64",
+        "/usr/lib/x86_64-linux-gnu/vkpager",
         "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu/vkpager",
         "/usr/lib/aarch64-linux-gnu",
     ] {
         candidates.push(Path::new(sys_dir).join(LAYER_FILENAME));
@@ -235,9 +260,12 @@ fn json_escape(input: &str) -> String {
 }
 
 fn render_manifest(lib_path: &Path) -> Result<String, String> {
-    let lib_str = lib_path
-        .to_str()
-        .ok_or_else(|| format!("layer library path is not valid UTF-8: {}", lib_path.display()))?;
+    let lib_str = lib_path.to_str().ok_or_else(|| {
+        format!(
+            "layer library path is not valid UTF-8: {}",
+            lib_path.display()
+        )
+    })?;
     Ok(MANIFEST_TEMPLATE.replace("@LIBRARY_PATH@", &json_escape(lib_str)))
 }
 
@@ -263,11 +291,18 @@ fn ensure_manifest(dir: &Path, lib_path: &Path) -> Result<PathBuf, String> {
     }
 
     let tmp_path = canonical_dir.join(format!(".{MANIFEST_FILENAME}.{}.tmp", std::process::id()));
-    fs::write(&tmp_path, expected.as_bytes())
-        .map_err(|e| format!("failed to write temporary manifest {}: {e}", tmp_path.display()))?;
+    fs::write(&tmp_path, expected.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write temporary manifest {}: {e}",
+            tmp_path.display()
+        )
+    })?;
     if let Err(e) = fs::rename(&tmp_path, &manifest_path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(format!("failed to install manifest {}: {e}", manifest_path.display()));
+        return Err(format!(
+            "failed to install manifest {}: {e}",
+            manifest_path.display()
+        ));
     }
     Ok(canonical_dir)
 }
@@ -413,8 +448,13 @@ fn exec_command(mut cmd: Command, program: &str) -> Result<ExitCode, String> {
 
 #[cfg(not(unix))]
 fn exec_command(mut cmd: Command, program: &str) -> Result<ExitCode, String> {
-    let status = cmd.status().map_err(|e| format!("failed to execute `{program}`: {e}"))?;
-    let code = status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1);
+    let status = cmd
+        .status()
+        .map_err(|e| format!("failed to execute `{program}`: {e}"))?;
+    let code = status
+        .code()
+        .and_then(|c| u8::try_from(c).ok())
+        .unwrap_or(1);
     Ok(ExitCode::from(code))
 }
 
@@ -425,7 +465,11 @@ fn main() -> ExitCode {
             print!("{}", usage());
             ExitCode::SUCCESS
         }
-        Ok(Action::Run(opts)) => match run(opts) {
+        Ok(Action::Version) => {
+            println!("vkpager {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Ok(Action::Run(opts)) => match run(*opts) {
             Ok(code) => code,
             Err(err) => {
                 eprintln!("[vkpager] error: {err}");
@@ -471,7 +515,10 @@ mod tests {
         assert_eq!(opts.report_vram_mb.as_deref(), Some("16384"));
         assert_eq!(opts.vram_limit_mb.as_deref(), Some("6144"));
         assert_eq!(opts.log.as_deref(), Some("debug"));
-        assert_eq!(opts.command, s(&["./game", "--fullscreen", "--mode", "ultra"]));
+        assert_eq!(
+            opts.command,
+            s(&["./game", "--fullscreen", "--mode", "ultra"])
+        );
     }
 
     #[test]
@@ -487,9 +534,28 @@ mod tests {
     #[test]
     fn help_and_errors() {
         assert_eq!(parse_args(&s(&["--help"])).unwrap(), Action::Help);
+        assert_eq!(parse_args(&s(&["--version"])).unwrap(), Action::Version);
+        assert_eq!(parse_args(&s(&["-V"])).unwrap(), Action::Version);
         assert!(parse_args(&[]).is_err());
         assert!(parse_args(&s(&["--bogus", "./game"])).is_err());
         assert!(parse_args(&s(&["--report-vram-mb"])).is_err());
+    }
+
+    #[test]
+    fn discovers_lib_vkpager_subdir_from_prefix() {
+        let root = env::temp_dir().join(format!("vkpager-cli-test-{}", std::process::id()));
+        let bin_dir = root.join("bin");
+        let lib_dir = root.join("lib/vkpager");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+        let fake_exe = bin_dir.join("vkpager");
+        let fake_lib = lib_dir.join(LAYER_FILENAME);
+        fs::write(&fake_exe, b"").unwrap();
+        fs::write(&fake_lib, b"").unwrap();
+
+        let found = find_layer_library(None, None, Some(&fake_exe), None).unwrap();
+        assert_eq!(found, canonical_or_self(fake_lib));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -512,7 +578,11 @@ mod tests {
         let list: Vec<PathBuf> = env::split_paths(&merged).collect();
         assert_eq!(
             list,
-            vec![PathBuf::from("/c"), PathBuf::from("/a"), PathBuf::from("/b")]
+            vec![
+                PathBuf::from("/c"),
+                PathBuf::from("/a"),
+                PathBuf::from("/b")
+            ]
         );
     }
 }

@@ -173,7 +173,9 @@ impl MigratePacer {
         if self.pages_per_sec <= 0.0 {
             return;
         }
-        let dt = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        let dt = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         if dt > 0.0 {
             self.tokens = (self.tokens + dt * self.pages_per_sec).min(self.burst_pages);
             self.last_refill = now;
@@ -1384,8 +1386,7 @@ impl SparseEngine {
                                 },
                             );
                             if in_vram {
-                                st.pinned_vram_bytes =
-                                    st.pinned_vram_bytes.saturating_add(vm_size);
+                                st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(vm_size);
                                 st.recompute_limits();
                             }
                             real
@@ -1801,8 +1802,8 @@ impl SparseEngine {
                             if head.wait_semaphore_value_count > 0
                                 && !head.p_wait_semaphore_values.is_null()
                             {
-                                let n = (head.wait_semaphore_value_count as usize)
-                                    .min(orig_wait_count);
+                                let n =
+                                    (head.wait_semaphore_value_count as usize).min(orig_wait_count);
                                 // SAFETY: `n` valid wait values.
                                 vals.extend_from_slice(unsafe {
                                     std::slice::from_raw_parts(head.p_wait_semaphore_values, n)
@@ -1947,8 +1948,7 @@ impl SparseEngine {
                 for (orig_s, waits_opt) in orig.iter().zip(wait_storage.iter()) {
                     if let Some(waits) = waits_opt {
                         let mut patched = *orig_s;
-                        patched.wait_semaphore_info_count =
-                            u32::try_from(waits.len()).unwrap_or(0);
+                        patched.wait_semaphore_info_count = u32::try_from(waits.len()).unwrap_or(0);
                         patched.p_wait_semaphore_infos = waits.as_ptr();
                         wrapped.push(patched);
                     } else {
@@ -2017,7 +2017,9 @@ impl SparseEngine {
             let budget = if stats.vram_used > high_pages {
                 REBALANCE_BUDGET
             } else {
-                self.pacer.lock().available(REBALANCE_BUDGET, Instant::now())
+                self.pacer
+                    .lock()
+                    .available(REBALANCE_BUDGET, Instant::now())
             };
             let raw = if budget > 0 {
                 st.tiering.rebalance(budget)
@@ -2196,7 +2198,9 @@ impl SparseEngine {
         if !compact_moves.is_empty() {
             match self.execute_moves_pipelined(&compact_moves) {
                 Ok(cm) if cm > 0 => {
-                    self.pacer.lock().consume(compact_moves.len(), Instant::now());
+                    self.pacer
+                        .lock()
+                        .consume(compact_moves.len(), Instant::now());
                     let mut st = self.state.lock();
                     for m in &compact_moves {
                         if let Some(r) = st.resources.get_mut(&m.alloc) {

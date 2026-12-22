@@ -76,10 +76,12 @@ unsafe fn try_create(
         };
         let instance = ash::Instance::load(&static_fn, handle);
         let key = ffi::dispatch_key(vk::Handle::as_raw(handle) as usize);
-        let get_pd_mem_props2: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2> =
-            cast_fn(next_gipa(handle, c"vkGetPhysicalDeviceMemoryProperties2".as_ptr()));
-        let get_pd_mem_props2_khr: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2> =
-            cast_fn(next_gipa(handle, c"vkGetPhysicalDeviceMemoryProperties2KHR".as_ptr()));
+        let get_pd_mem_props2: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2> = cast_fn(
+            next_gipa(handle, c"vkGetPhysicalDeviceMemoryProperties2".as_ptr()),
+        );
+        let get_pd_mem_props2_khr: Option<vk::PFN_vkGetPhysicalDeviceMemoryProperties2> = cast_fn(
+            next_gipa(handle, c"vkGetPhysicalDeviceMemoryProperties2KHR".as_ptr()),
+        );
         registry::insert_instance(
             key,
             InstanceData {
@@ -260,7 +262,12 @@ pub unsafe extern "system" fn get_physical_device_memory_properties(
             return;
         };
         // SAFETY: forwarding to the next layer.
-        unsafe { (inst.instance.fp_v1_0().get_physical_device_memory_properties)(pd, out) };
+        unsafe {
+            (inst
+                .instance
+                .fp_v1_0()
+                .get_physical_device_memory_properties)(pd, out)
+        };
         // SAFETY: `out` is valid and just populated by the driver.
         maybe_apply_reported_vram(&inst, pd, unsafe { &mut *out }, None);
     });
@@ -332,8 +339,11 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
 
     fn discrete_gpu_props() -> vk::PhysicalDeviceMemoryProperties {
-        let mut p = vk::PhysicalDeviceMemoryProperties::default();
-        p.memory_heap_count = 3;
+        let mut p = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 3,
+            memory_type_count: 2,
+            ..Default::default()
+        };
         p.memory_heaps[0] = vk::MemoryHeap {
             size: 8 * GIB,
             flags: vk::MemoryHeapFlags::DEVICE_LOCAL,
@@ -346,7 +356,6 @@ mod tests {
             size: 32 * GIB,
             flags: vk::MemoryHeapFlags::empty(),
         };
-        p.memory_type_count = 2;
         p.memory_types[0] = vk::MemoryType {
             property_flags: vk::MemoryPropertyFlags::DEVICE_LOCAL,
             heap_index: 0,
@@ -418,8 +427,10 @@ mod tests {
             None
         );
 
-        let mut uma = vk::PhysicalDeviceMemoryProperties::default();
-        uma.memory_heap_count = 1;
+        let mut uma = vk::PhysicalDeviceMemoryProperties {
+            memory_heap_count: 1,
+            ..Default::default()
+        };
         uma.memory_heaps[0] = vk::MemoryHeap {
             size: 16 * GIB,
             flags: vk::MemoryHeapFlags::DEVICE_LOCAL,

@@ -102,11 +102,7 @@ impl ImageLayoutState {
 
     /// Applies one `LayoutTransition` to the matching `(mip, layer)` range and
     /// updates `EXCLUSIVE` queue-family ownership.
-    pub fn apply_transition(
-        &mut self,
-        tr: &LayoutTransition,
-        submit_queue_family: Option<u32>,
-    ) {
+    pub fn apply_transition(&mut self, tr: &LayoutTransition, submit_queue_family: Option<u32>) {
         if tr.new_layout != vk::ImageLayout::UNDEFINED.as_raw() {
             let max_mips = self.mip_levels;
             let max_layers = self.array_layers;
@@ -726,8 +722,11 @@ pub fn execute_batch(
     // Resolve moves into scratch slots 0..k (non-colliding buffer moves copy directly).
     let direct_flags = direct_buffer_copy_flags(moves);
     let mut resolved = Vec::with_capacity(moves.len());
-    for (slot, ((m, &layout), &direct_copy)) in
-        moves.iter().zip(&move_layouts).zip(&direct_flags).enumerate()
+    for (slot, ((m, &layout), &direct_copy)) in moves
+        .iter()
+        .zip(&move_layouts)
+        .zip(&direct_flags)
+        .enumerate()
     {
         let Some(res) = resources.get(&m.alloc) else {
             continue;

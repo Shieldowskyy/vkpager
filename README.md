@@ -4,13 +4,14 @@ An implicit Vulkan layer written in Rust that tiers memory between VRAM and
 pinned host RAM, so applications get slower instead of crashing with
 `VK_ERROR_OUT_OF_DEVICE_MEMORY` when VRAM runs out.
 
-Status: milestones **M0–M8 completed** on Linux `x86_64` (pass-through layer,
-stage-1 host-memory allocation spilling `tier`, per-submit resource tracking and
-trace replay, stage-2 64 KiB sparse 2D texture migration `sparse` with timeline
-semaphores, dynamic `VK_EXT_memory_budget` watermarks with compositor headroom
-and watchdog/app-filter safety nets, plus DXVK, VKD3D-Proton, Wayland, X11,
-multi-device, and multi-GPU compatibility). Next: **M9** (portability pass) and
-**M10** (packaging and `v0.1.0` release). See [ROADMAP.md](ROADMAP.md).
+Status: **`v0.1.0` portable Linux release** (`x86_64` & `aarch64`, static CLI
+launcher + `glibc 2.28` Vulkan layer; milestones **M0–M8** & **M10** packaging
+completed: pass-through layer, stage-1 host-memory allocation spilling `tier`,
+per-submit resource tracking and trace replay, stage-2 64 KiB sparse 2D/3D
+texture migration `sparse` with timeline semaphores, dynamic
+`VK_EXT_memory_budget` watermarks with compositor headroom and
+watchdog/app-filter safety nets, plus DXVK, VKD3D-Proton, Wayland, X11,
+multi-device, and multi-GPU compatibility). See [ROADMAP.md](ROADMAP.md).
 
 ## Documentation
 
@@ -44,22 +45,28 @@ so the game slows down slightly instead of crashing.
 > non-anti-cheat modes). Do **not** use it in online multiplayer titles with
 > anti-cheat (EAC, BattlEye, etc.).
 
-### 1. One-time install
+### 1. One-time install (no compiling, no `sudo`)
 
-Build `vkpager` and copy the launcher + Vulkan layer into your user folder (no
-`sudo` required):
+Paste this one-liner in your terminal — works on any modern Linux distro
+(Ubuntu, Debian, Mint, Pop!_OS, Fedora, Nobara, Bazzite, SteamOS, Arch,
+CachyOS, openSUSE, NixOS, etc.):
 
 ```bash
-cargo build --release -p vkpager-layer
-mkdir -p /tmp/vkpager && sed "s|@LIBRARY_PATH@|$PWD/target/release/libvkpager_layer.so|" \
-  crates/layer/manifest/vkpager_layer.json.in > /tmp/vkpager/vkpager_layer.json
-mkdir -p ~/.local/bin ~/.local/lib && \
-  cp target/release/vkpager ~/.local/bin/ && \
-  cp target/release/libvkpager_layer.so ~/.local/lib/
+curl -fsSL https://github.com/Shieldowskyy/vkpager/releases/latest/download/install.sh | sh
 ```
 
-That's it — `vkpager` configures the Vulkan manifest and Steam container paths
-automatically every time you launch a game.
+*(If your system has `wget` instead of `curl`:
+`wget -qO- https://github.com/Shieldowskyy/vkpager/releases/latest/download/install.sh | sh`)*
+
+It downloads the prebuilt portable `vkpager` launcher (`~/.local/bin/vkpager`)
+and Vulkan layer (`~/.local/lib/vkpager/libvkpager_layer.so`), verifies the
+SHA-256 checksum, and sets everything up automatically.
+
+To **uninstall** cleanly at any time:
+
+```bash
+curl -fsSL https://github.com/Shieldowskyy/vkpager/releases/latest/download/install.sh | sh -s -- --uninstall
+```
 
 ### 2. Run your game
 
@@ -87,6 +94,15 @@ launchers do not always expand `$HOME`):
   `/home/<your-user>/.local/bin/vkpager` (add `--report-vram-mb auto` in wrapper arguments if needed)
 - **Lutris:** *Configure* → *System options* → *Command prefix*:
   `/home/<your-user>/.local/bin/vkpager --report-vram-mb auto`
+
+#### Flatpak Steam note
+
+If you run the **Flatpak** version of Steam (`com.valvesoftware.Steam`), run
+this once so the Flatpak sandbox can read `vkpager`:
+
+```bash
+flatpak override --user --filesystem=~/.local/bin:ro --filesystem=~/.local/lib/vkpager:ro com.valvesoftware.Steam
+```
 
 #### Terminal / standalone game
 
@@ -140,8 +156,8 @@ vkpager [OPTIONS] [--] <COMMAND> [ARGS...]
 
 What `vkpager` sets up automatically:
 1. Locates `libvkpager_layer.so` (checks `--layer-lib`, `VKPAGER_LAYER_LIB`,
-   sibling `../lib`/`../lib64`, `./target/{release,debug}`, and system library
-   paths).
+   sibling `../lib/vkpager` / `../lib64/vkpager` / `../lib` / `../lib64`,
+   `./target/{release,debug}`, and system library paths).
 2. Atomically writes `vkpager_layer.json` into `$XDG_CACHE_HOME/vkpager/implicit_layer.d`
    (or `~/.cache/vkpager/implicit_layer.d`) and prepends it to
    `VK_ADD_IMPLICIT_LAYER_PATH`.
@@ -149,6 +165,16 @@ What `vkpager` sets up automatically:
    both the manifest directory and library directory to
    `PRESSURE_VESSEL_FILESYSTEMS_RO` so Steam Linux Runtime (`sniper`) mounts
    them inside the container.
+
+### Building from source
+
+If you prefer compiling from source instead of using the prebuilt release
+binaries:
+
+```bash
+cargo xtask install      # builds release & installs into ~/.local (or $VKPAGER_PREFIX)
+cargo xtask uninstall    # removes ~/.local/{bin/vkpager,lib/vkpager} and ~/.cache/vkpager
+```
 
 ### Fine-tuning via environment variables
 

@@ -39,11 +39,16 @@ pub enum Admission {
 #[derive(Debug, Clone, Copy)]
 enum Kind {
     /// `DEVICE_LOCAL` without `HOST_VISIBLE`: the types we may spill from.
-    PureDeviceLocal { heap: u32 },
+    PureDeviceLocal {
+        heap: u32,
+    },
     /// `DEVICE_LOCAL | HOST_VISIBLE` sharing a heap with a pure `DEVICE_LOCAL`
     /// type (Resizable BAR). Accounted against VRAM and spillable to host RAM
     /// when host-property compatible, but never virtualized as `vmem`.
-    RebarDeviceLocal { heap: u32, spillable: bool },
+    RebarDeviceLocal {
+        heap: u32,
+        spillable: bool,
+    },
     Other,
 }
 
@@ -328,7 +333,13 @@ impl Tier {
     pub fn is_spillable(&self, memory_type: u32) -> bool {
         matches!(
             self.kinds.get(memory_type as usize),
-            Some(Kind::PureDeviceLocal { .. } | Kind::RebarDeviceLocal { spillable: true, .. })
+            Some(
+                Kind::PureDeviceLocal { .. }
+                    | Kind::RebarDeviceLocal {
+                        spillable: true,
+                        ..
+                    }
+            )
         )
     }
 

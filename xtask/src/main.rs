@@ -255,8 +255,83 @@ fn run_soak(duration_secs: u64) -> Result<(), String> {
     Ok(())
 }
 
+fn default_install_prefix() -> Result<std::path::PathBuf, String> {
+    if let Some(p) = std::env::var_os("VKPAGER_PREFIX").filter(|v| !v.is_empty()) {
+        return Ok(std::path::PathBuf::from(p));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| "HOME is not set; pass VKPAGER_PREFIX=<dir>".to_owned())?;
+    Ok(std::path::PathBuf::from(home).join(".local"))
+}
+
+fn install_user() -> Result<(), String> {
+    if !run_cargo(&["build", "--release", "-p", "vkpager-layer", "-p", "vkpager"]) {
+        return Err("release build failed".into());
+    }
+    let root = std::env::current_dir().map_err(|e| e.to_string())?;
+    let prefix = default_install_prefix()?;
+    let bin_dir = prefix.join("bin");
+    let lib_dir = prefix.join("lib/vkpager");
+    std::fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&lib_dir).map_err(|e| e.to_string())?;
+
+    let dst_bin = bin_dir.join("vkpager");
+    let dst_lib = lib_dir.join("libvkpager_layer.so");
+    std::fs::copy(root.join("target/release/vkpager"), &dst_bin).map_err(|e| e.to_string())?;
+    std::fs::copy(root.join("target/release/libvkpager_layer.so"), &dst_lib)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "installed:\n  {}\n  {}",
+        dst_bin.display(),
+        dst_lib.display()
+    );
+    Ok(())
+}
+
+fn uninstall_user() -> Result<(), String> {
+    let prefix = default_install_prefix()?;
+    for path in [
+        prefix.join("bin/vkpager"),
+        prefix.join("lib/vkpager/libvkpager_layer.so"),
+        prefix.join("lib/libvkpager_layer.so"),
+    ] {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            println!("removed {}", path.display());
+        }
+    }
+    let _ = std::fs::remove_dir(prefix.join("lib/vkpager"));
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")));
+    if let Some(cache_root) = cache {
+        let vkpager_cache = cache_root.join("vkpager");
+        if vkpager_cache.exists() {
+            std::fs::remove_dir_all(&vkpager_cache).map_err(|e| e.to_string())?;
+            println!("removed {}", vkpager_cache.display());
+        }
+    }
+    Ok(())
+}
+
 fn main() -> ExitCode {
     match std::env::args().nth(1).as_deref() {
+        Some("install") => match install_user() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("install failed: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("uninstall") => match uninstall_user() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("uninstall failed: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Some("soak") => {
             let secs = std::env::args()
                 .nth(2)
@@ -285,7 +360,7 @@ fn main() -> ExitCode {
             }
         }
         _ => {
-            eprintln!("usage: cargo xtask check | gpu-tests | soak [secs]");
+            eprintln!("usage: cargo xtask check | install | uninstall | gpu-tests | soak [secs]");
             ExitCode::FAILURE
         }
     }
