@@ -194,6 +194,8 @@ pub struct SubmitGate {
     pub pending_desc_images: HashSet<u64>,
     /// Newly written descriptor-buffer `AllocId`s to touch on the next submit.
     pub pending_desc_touches: Vec<AllocId>,
+    /// Last application `VkQueue` raw handle that signaled `app_timeline`.
+    pub last_app_queue: Option<u64>,
 }
 
 impl SubmitGate {
@@ -212,6 +214,7 @@ impl SubmitGate {
             desc_exposed_allocs: HashSet::new(),
             pending_desc_images: HashSet::new(),
             pending_desc_touches: Vec::new(),
+            last_app_queue: None,
         }
     }
 
@@ -1004,7 +1007,11 @@ pub fn execute_batch(
         let mut g = gate.lock();
         let (res_wa, res_wm) = g.wait_serials(&affected_vec);
         let wait_app = res_wa.max(page_wait_app);
-        let wait_mig = res_wm.max(page_wait_mig);
+        // `mig_timeline` is shared across `transfer_queue` and `sparse_queue`;
+        // Vulkan requires timeline semaphore signal operations across distinct
+        // queues to execute in strictly increasing value order (`VUID-03242` /
+        // `VUID-03245`), so every batch must order after `g.mig_serial`.
+        let wait_mig = g.mig_serial.max(res_wm).max(page_wait_mig);
         let cur_app = mig.query_counter(mig.app_timeline);
         let cur_mig = mig.query_counter(mig.mig_timeline);
         log::trace!(
@@ -1031,8 +1038,7 @@ pub fn execute_batch(
         let mut bind_wait_vals = base_wait_vals.clone();
 
         if need_pre {
-            g.mig_serial += 1;
-            let m1 = g.mig_serial;
+            let m1 = g.mig_serial + 1;
             let sig_sems = [mig.mig_timeline];
             let sig_vals = [m1];
             let mut tl_info = vk::TimelineSemaphoreSubmitInfo::default()
@@ -1051,12 +1057,12 @@ pub fn execute_batch(
             if res != vk::Result::SUCCESS {
                 return Err(res);
             }
+            g.mig_serial = m1;
             bind_wait_sems = vec![mig.mig_timeline];
             bind_wait_vals = vec![m1];
         }
 
-        g.mig_serial += 1;
-        let m2 = g.mig_serial;
+        let m2 = g.mig_serial + 1;
         let sig_sems = [mig.mig_timeline];
         let sig_vals = [m2];
         let mut tl_info = vk::TimelineSemaphoreSubmitInfo::default()
@@ -1076,11 +1082,11 @@ pub fn execute_batch(
         if res != vk::Result::SUCCESS {
             return Err(res);
         }
+        g.mig_serial = m2;
 
         let mut done = m2;
         if need_post {
-            g.mig_serial += 1;
-            let m3 = g.mig_serial;
+            let m3 = g.mig_serial + 1;
             let w_sems = [mig.mig_timeline];
             let w_vals = [m2];
             let w_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
@@ -1102,6 +1108,7 @@ pub fn execute_batch(
             if res != vk::Result::SUCCESS {
                 return Err(res);
             }
+            g.mig_serial = m3;
             done = m3;
         }
 

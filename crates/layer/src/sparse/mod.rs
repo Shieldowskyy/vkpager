@@ -134,7 +134,7 @@ pub struct SparseEngine {
     reclaimed_slabs: AtomicU64,
     /// Lock 0: serializes `Migrator`'s `cmd_pre`/`cmd_post` across waits.
     /// Strict lock order: `gpu_serial` (0) -> `state` (1) -> `submit_gate` (2).
-    gpu_serial: Mutex<()>,
+    pub(crate) gpu_serial: Mutex<()>,
     /// Lock 1: always lock after `gpu_serial` and before `submit_gate`.
     pub state: Mutex<EngineState>,
     /// Lock 2: serializes `vkQueueSubmit`, `vkQueueBindSparse`, and `vkDeviceWaitIdle`.
@@ -2069,11 +2069,22 @@ impl SparseEngine {
             }
 
             // Pass 2: wire stable pointers from `storage` into `wrapped` (storage never reallocates).
-            // Declare trailing signal structs before `wrapped` so borrows outlive `wrapped`.
+            // If the application switches between multiple queues (e.g. Graphics + Async Compute),
+            // chain the trailing `app_timeline` signal after `prev_app` to satisfy VUID-03242.
+            let prev_app = serial.saturating_sub(1);
+            let raw_queue = vk::Handle::as_raw(queue);
+            let need_app_order = g.last_app_queue.is_some_and(|q| q != raw_queue)
+                && prev_app > self.migrator.query_counter(self.migrator.app_timeline);
+            let sig_wait_sems = [self.migrator.app_timeline];
+            let sig_wait_vals = [prev_app];
+            let sig_wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
             let sig_sems = [self.migrator.app_timeline];
             let sig_vals = [serial];
             let mut sig_tl =
                 vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&sig_vals);
+            if need_app_order {
+                sig_tl = sig_tl.wait_semaphore_values(&sig_wait_vals);
+            }
             let mut wrapped: Vec<vk::SubmitInfo<'_>> = Vec::with_capacity(orig.len() + 1);
             if need_gpu_wait {
                 for (orig_s, slot_opt) in orig.iter().zip(storage.iter_mut()) {
@@ -2094,13 +2105,17 @@ impl SparseEngine {
             } else {
                 wrapped.extend_from_slice(orig);
             }
-            wrapped.push(
-                vk::SubmitInfo::default()
-                    .push_next(&mut sig_tl)
-                    .signal_semaphores(&sig_sems),
-            );
+            let mut trail = vk::SubmitInfo::default()
+                .push_next(&mut sig_tl)
+                .signal_semaphores(&sig_sems);
+            if need_app_order {
+                trail = trail
+                    .wait_semaphores(&sig_wait_sems)
+                    .wait_dst_stage_mask(&sig_wait_stages);
+            }
+            wrapped.push(trail);
 
-            // SAFETY: `storage`, `sig_sems`, `sig_vals`, and `sig_tl` stay alive across `next`.
+            // SAFETY: `storage`, `sig_*`, and `sig_tl` stay alive across `next`.
             let res = unsafe {
                 next(
                     queue,
@@ -2116,8 +2131,10 @@ impl SparseEngine {
                 return res;
             }
             if res != vk::Result::SUCCESS {
+                g.app_serial = prev_app;
                 return res;
             }
+            g.last_app_queue = Some(raw_queue);
             (serial, touched_set)
         };
 
@@ -2181,6 +2198,14 @@ impl SparseEngine {
                 }
             }
 
+            let prev_app = serial.saturating_sub(1);
+            let raw_queue = vk::Handle::as_raw(queue);
+            let need_app_order = g.last_app_queue.is_some_and(|q| q != raw_queue)
+                && prev_app > self.migrator.query_counter(self.migrator.app_timeline);
+            let sig_wait_info = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(self.migrator.app_timeline)
+                .value(prev_app)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let sig_info = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(self.migrator.app_timeline)
                 .value(serial)
@@ -2200,9 +2225,13 @@ impl SparseEngine {
             } else {
                 wrapped.extend_from_slice(orig);
             }
-            wrapped.push(vk::SubmitInfo2::default().signal_semaphore_infos(&sig_info));
+            let mut trail2 = vk::SubmitInfo2::default().signal_semaphore_infos(&sig_info);
+            if need_app_order {
+                trail2 = trail2.wait_semaphore_infos(&sig_wait_info);
+            }
+            wrapped.push(trail2);
 
-            // SAFETY: `wait_storage` and `sig_info` stay alive across `next`.
+            // SAFETY: `wait_storage`, `sig_wait_info`, and `sig_info` stay alive across `next`.
             let res = unsafe {
                 next(
                     queue,
@@ -2218,8 +2247,10 @@ impl SparseEngine {
                 return res;
             }
             if res != vk::Result::SUCCESS {
+                g.app_serial = prev_app;
                 return res;
             }
+            g.last_app_queue = Some(raw_queue);
             (serial, touched_set)
         };
 

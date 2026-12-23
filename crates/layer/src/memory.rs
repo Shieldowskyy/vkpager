@@ -840,6 +840,7 @@ pub unsafe extern "system" fn device_wait_idle(device: vk::Device) -> vk::Result
         return vk::Result::ERROR_UNKNOWN;
     };
     if let Some(sparse) = &data.sparse {
+        let _gpu = sparse.gpu_serial.lock();
         let _st = sparse.state.lock();
         let _gate = sparse.submit_gate.lock();
         // SAFETY: externally synchronized against our private queues.
