@@ -1303,6 +1303,15 @@ macro_rules! device_requirements_hook {
                         if sparse.$will_be_sparse(create_info) {
                             let mut patched_create = *create_info;
                             patched_create.flags = $patch_flags(patched_create.flags);
+                            let concurrent_families = [0u32, sparse.migrator.transfer_family];
+                            if patched_create.sharing_mode == vk::SharingMode::EXCLUSIVE
+                                && sparse.migrator.transfer_family != 0
+                            {
+                                patched_create.sharing_mode = vk::SharingMode::CONCURRENT;
+                                patched_create.queue_family_index_count = 2;
+                                patched_create.p_queue_family_indices =
+                                    concurrent_families.as_ptr();
+                            }
                             let mut patched_info = *info;
                             patched_info.p_create_info = &patched_create;
                             next(device, &patched_info, out);

@@ -718,6 +718,18 @@ impl SparseEngine {
         let mut sparse_info = *orig;
         sparse_info.flags = sparse_flags;
         sparse_info.usage = sparse_usage;
+        // When `transfer_family` is not family 0 (e.g., UE5 consumed all graphics
+        // queue slots so `transfer_q` fell back to async compute), upgrade
+        // EXCLUSIVE sparse images to CONCURRENT across `[0, transfer_family]` so
+        // they can be migrated without QFOT barriers (`qfot_blocked=0`).
+        let concurrent_families = [0u32, self.migrator.transfer_family];
+        let upgraded_concurrent =
+            orig.sharing_mode == vk::SharingMode::EXCLUSIVE && self.migrator.transfer_family != 0;
+        if upgraded_concurrent {
+            sparse_info.sharing_mode = vk::SharingMode::CONCURRENT;
+            sparse_info.queue_family_index_count = 2;
+            sparse_info.p_queue_family_indices = concurrent_families.as_ptr();
+        }
         let res = unsafe { (fp.create_image)(device, &sparse_info, alloc, out) };
         if res != vk::Result::SUCCESS {
             return None;
@@ -786,7 +798,7 @@ impl SparseEngine {
             handle,
             orig.mip_levels,
             orig.array_layers,
-            orig.sharing_mode == vk::SharingMode::EXCLUSIVE,
+            !upgraded_concurrent && orig.sharing_mode == vk::SharingMode::EXCLUSIVE,
         );
         Some(vk::Result::SUCCESS)
     }
