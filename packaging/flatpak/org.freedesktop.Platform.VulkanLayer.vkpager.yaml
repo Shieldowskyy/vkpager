@@ -1,0 +1,48 @@
+id: org.freedesktop.Platform.VulkanLayer.vkpager
+branch: '24.08'
+runtime: org.freedesktop.Platform
+runtime-version: '24.08'
+sdk: org.freedesktop.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+build-extension: true
+separate-locales: false
+appstream-compose: false
+
+build-options:
+  prefix: /usr/lib/extensions/vulkan/vkpager
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/vkpager/cargo
+
+modules:
+  - name: vkpager
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --locked -p vkpager -p vkpager-layer
+      - install -Dm755 target/release/vkpager ${FLATPAK_DEST}/bin/vkpager
+      - install -Dm755 target/release/libvkpager_layer.so ${FLATPAK_DEST}/lib/vkpager/libvkpager_layer.so
+      - install -dm755 ${FLATPAK_DEST}/share/vulkan/implicit_layer.d
+      - |
+        cat > ${FLATPAK_DEST}/share/vulkan/implicit_layer.d/vkpager_layer.json <<'EOF'
+        {
+          "file_format_version": "1.2.0",
+          "layer": {
+            "name": "VK_LAYER_VKPAGER_pager",
+            "type": "GLOBAL",
+            "library_path": "/usr/lib/extensions/vulkan/vkpager/lib/vkpager/libvkpager_layer.so",
+            "api_version": "1.3.0",
+            "implementation_version": "1",
+            "description": "vkpager: VRAM/RAM memory tiering layer",
+            "functions": {
+              "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+            },
+            "enable_environment": { "VKPAGER_ENABLE": "1" },
+            "disable_environment": { "VKPAGER_DISABLE": "1" }
+          }
+        }
+        EOF
+    sources:
+      - type: git
+        url: https://github.com/Shieldowskyy/vkpager.git
+        tag: v0.1.10

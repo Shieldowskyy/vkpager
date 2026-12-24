@@ -60,6 +60,8 @@ Measured behavior on real workloads:
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — measured hardware benchmarks,
   WSI / multi-GPU / DXVK / VKD3D-Proton matrix, limitations, and workarounds
 - [docs/DECISIONS.md](docs/DECISIONS.md) — append-only design decision log
+- [docs/PACKAGING.md](docs/PACKAGING.md) — Debian/Ubuntu `.deb`, Arch AUR,
+  Fedora Copr, and Flatpak Vulkan layer packaging guide
 
 ## Workspace layout
 
@@ -103,6 +105,12 @@ curl -fsSL https://github.com/Shieldowskyy/vkpager/releases/latest/download/inst
 It downloads the prebuilt portable `vkpager` launcher (`~/.local/bin/vkpager`)
 and Vulkan layer (`~/.local/lib/vkpager/libvkpager_layer.so`), verifies the
 SHA-256 checksum, and sets everything up automatically.
+
+**Distro packages:** native Debian/Ubuntu `.deb` packages (`amd64` & `arm64`)
+are attached to every GitHub Release; recipes for **Arch AUR**
+(`packaging/aur/PKGBUILD`), **Fedora Copr** (`packaging/rpm/vkpager.spec`), and
+**Flatpak** (`packaging/flatpak/org.freedesktop.Platform.VulkanLayer.vkpager.yaml`)
+are documented in [docs/PACKAGING.md](docs/PACKAGING.md).
 
 To **uninstall** cleanly at any time:
 

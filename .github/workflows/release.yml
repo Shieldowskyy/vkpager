@@ -151,17 +151,78 @@ jobs:
           path: release-staging
           merge-multiple: true
 
+      - name: Build Debian packages (.deb)
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          build_deb() {
+            local tar_arch="$1"
+            local deb_arch="$2"
+            local work="deb-work-${deb_arch}"
+            rm -rf "$work"
+            mkdir -p "$work/DEBIAN" "$work/usr/bin" "$work/usr/lib/vkpager" \
+              "$work/usr/share/vulkan/implicit_layer.d" "$work/usr/share/doc/vkpager"
+            tar -xzf "release-staging/vkpager-linux-${tar_arch}.tar.gz" -C "$work"
+            cp "$work/vkpager-linux-${tar_arch}/bin/vkpager" "$work/usr/bin/vkpager"
+            cp "$work/vkpager-linux-${tar_arch}/lib/vkpager/libvkpager_layer.so" "$work/usr/lib/vkpager/libvkpager_layer.so"
+            cp LICENSE-MIT LICENSE-APACHE "$work/usr/share/doc/vkpager/"
+            rm -rf "$work/vkpager-linux-${tar_arch}"
+            chmod 0755 "$work/usr/bin/vkpager" "$work/usr/lib/vkpager/libvkpager_layer.so"
+            cat > "$work/usr/share/vulkan/implicit_layer.d/vkpager_layer.json" <<'EOF'
+          {
+            "file_format_version": "1.2.0",
+            "layer": {
+              "name": "VK_LAYER_VKPAGER_pager",
+              "type": "GLOBAL",
+              "library_path": "/usr/lib/vkpager/libvkpager_layer.so",
+              "api_version": "1.3.0",
+              "implementation_version": "1",
+              "description": "vkpager: VRAM/RAM memory tiering layer",
+              "functions": {
+                "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+              },
+              "enable_environment": { "VKPAGER_ENABLE": "1" },
+              "disable_environment": { "VKPAGER_DISABLE": "1" }
+            }
+          }
+          EOF
+            cat > "$work/DEBIAN/control" <<EOF
+          Package: vkpager
+          Version: ${VER}
+          Section: utils
+          Priority: optional
+          Architecture: ${deb_arch}
+          Depends: libc6 (>= 2.28), libvulkan1
+          Maintainer: Shieldziak <https://github.com/Shieldowskyy/vkpager>
+          Homepage: https://github.com/Shieldowskyy/vkpager
+          Description: Implicit Vulkan layer that tiers VRAM to pinned host RAM
+           Offloads excess 2D/3D textures and buffers from VRAM to pinned system RAM
+           on Linux NVIDIA GPUs to prevent VK_ERROR_OUT_OF_DEVICE_MEMORY crashes.
+          EOF
+            dpkg-deb --root-owner-group --build "$work" "release-staging/vkpager_${VER}_${deb_arch}.deb"
+          }
+          build_deb x86_64 amd64
+          build_deb aarch64 arm64
+
       - name: Prepare release assets and SHA256SUMS
         run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
           cp scripts/install.sh release-staging/install.sh
           chmod 0755 release-staging/install.sh
           cd release-staging
-          sha256sum vkpager-linux-x86_64.tar.gz vkpager-linux-aarch64.tar.gz install.sh > SHA256SUMS
+          sha256sum \
+            vkpager-linux-x86_64.tar.gz \
+            vkpager-linux-aarch64.tar.gz \
+            "vkpager_${VER}_amd64.deb" \
+            "vkpager_${VER}_arm64.deb" \
+            install.sh > SHA256SUMS
           cat SHA256SUMS
 
       - name: Write release notes
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
           cat > release-notes.md <<EOF
           ## Quick Install (any modern Linux distro, no Rust/compiler needed)
 
@@ -170,6 +231,10 @@ jobs:
           \`\`\`
 
           *(Or always track the latest release: \`curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh\`)*
+
+          ### Distro Packages
+          - **Debian / Ubuntu (\`.deb\`):** download \`vkpager_${VER}_amd64.deb\` (or \`arm64.deb\`) from the assets below and run \`sudo apt install ./vkpager_${VER}_amd64.deb\`.
+          - **Arch / CachyOS (AUR), Fedora / Nobara / Bazzite (Copr), Flatpak:** recipes and instructions in [\`docs/PACKAGING.md\`](https://github.com/${{ github.repository }}/blob/${TAG}/docs/PACKAGING.md) (\`packaging/aur/PKGBUILD\`, \`packaging/rpm/vkpager.spec\`, \`packaging/flatpak/org.freedesktop.Platform.VulkanLayer.vkpager.yaml\`).
 
           ### Steam Launch Options (single-player games only)
           - **Prevent out-of-VRAM crashes:**
@@ -200,5 +265,7 @@ jobs:
           files: |
             release-staging/vkpager-linux-x86_64.tar.gz
             release-staging/vkpager-linux-aarch64.tar.gz
+            release-staging/vkpager_*_amd64.deb
+            release-staging/vkpager_*_arm64.deb
             release-staging/install.sh
             release-staging/SHA256SUMS
