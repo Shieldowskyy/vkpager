@@ -131,6 +131,8 @@ pub struct SparseEngine {
     high_watermark_pct: u8,
     pacer: Mutex<MigratePacer>,
     pub app_queues: AppQueueCounts,
+    /// Queue families used to upgrade `EXCLUSIVE` sparse images to `CONCURRENT`.
+    pub concurrent_families: Vec<u32>,
     pub fns: Option<SparseFns>,
     pub migrator: Migrator,
     pub watchdog: Watchdog,
@@ -356,6 +358,7 @@ impl SparseEngine {
             high_watermark_pct: cfg.high_watermark_pct,
             pacer: Mutex::new(MigratePacer::new(cfg.migrate_mbps, Instant::now())),
             app_queues,
+            concurrent_families: caps.concurrent_families.clone(),
             fns,
             migrator,
             watchdog: Watchdog::new(cfg.watchdog_ms),
@@ -718,17 +721,17 @@ impl SparseEngine {
         let mut sparse_info = *orig;
         sparse_info.flags = sparse_flags;
         sparse_info.usage = sparse_usage;
-        // When `transfer_family` is not family 0 (e.g., UE5 consumed all graphics
-        // queue slots so `transfer_q` fell back to async compute), upgrade
-        // EXCLUSIVE sparse images to CONCURRENT across `[0, transfer_family]` so
-        // they can be migrated without QFOT barriers (`qfot_blocked=0`).
-        let concurrent_families = [0u32, self.migrator.transfer_family];
+        // Upgrade EXCLUSIVE sparse images to CONCURRENT across all active app
+        // queue families + `transfer_family` (when >= 2 distinct families exist)
+        // so neither async compute/transfer (vkd3d-proton) nor fallback transfer
+        // families (UE5) cause QFOT eviction blocks.
         let upgraded_concurrent =
-            orig.sharing_mode == vk::SharingMode::EXCLUSIVE && self.migrator.transfer_family != 0;
+            orig.sharing_mode == vk::SharingMode::EXCLUSIVE && self.concurrent_families.len() >= 2;
         if upgraded_concurrent {
             sparse_info.sharing_mode = vk::SharingMode::CONCURRENT;
-            sparse_info.queue_family_index_count = 2;
-            sparse_info.p_queue_family_indices = concurrent_families.as_ptr();
+            sparse_info.queue_family_index_count =
+                u32::try_from(self.concurrent_families.len()).unwrap_or(0);
+            sparse_info.p_queue_family_indices = self.concurrent_families.as_ptr();
         }
         let res = unsafe { (fp.create_image)(device, &sparse_info, alloc, out) };
         if res != vk::Result::SUCCESS {

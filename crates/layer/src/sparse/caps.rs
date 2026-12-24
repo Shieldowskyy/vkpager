@@ -30,6 +30,9 @@ pub struct SparseCaps {
     pub has_descriptor_buffer: bool,
     /// Planned private queue slots for transfer and sparse binding.
     pub queues: QueuePlan,
+    /// Distinct queue families (app-requested + our transfer family) for upgrading
+    /// `EXCLUSIVE` sparse images to `CONCURRENT` so QFOT never blocks eviction.
+    pub concurrent_families: Vec<u32>,
 }
 
 /// Private queue slots reserved by the layer (hidden from the application).
@@ -302,6 +305,22 @@ pub fn detect(
         return None;
     }
 
+    let mut concurrent_families: Vec<u32> = app_queues
+        .iter()
+        .filter(|&(&(_, _), &count)| count > 0)
+        .map(|(&(fam, _), _)| fam)
+        .filter(|&fam| {
+            families.get(fam as usize).is_some_and(|p| {
+                p.queue_flags.intersects(
+                    vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE | vk::QueueFlags::TRANSFER,
+                )
+            })
+        })
+        .collect();
+    concurrent_families.push(queues.transfer.0);
+    concurrent_families.sort_unstable();
+    concurrent_families.dedup();
+
     Some(SparseCaps {
         sparse_buffers: has_buf,
         sparse_images,
@@ -310,6 +329,7 @@ pub fn detect(
         add_ext_mem_host: has_ext_mem_host,
         has_descriptor_buffer,
         queues,
+        concurrent_families,
     })
 }
 
