@@ -259,7 +259,7 @@ pub fn create_budget_prober(
 pub fn build_tier(
     instance: &InstanceData,
     physical_device: vk::PhysicalDevice,
-) -> (Option<Tier>, Option<BudgetProber>) {
+) -> (Option<Arc<Tier>>, Option<BudgetProber>) {
     let cfg = config::get();
     if !cfg.mode.uses_tiering() || !is_app_allowed(cfg, instance) {
         return (None, None);
@@ -275,7 +275,7 @@ pub fn build_tier(
         .as_ref()
         .map(|p| p.sample().into_iter().map(|(b, _)| b).collect())
         .unwrap_or_default();
-    let tier = Tier::plan(cfg, &props, &budgets, platform::total_ram_bytes());
+    let tier = Tier::plan(cfg, &props, &budgets, platform::total_ram_bytes()).map(Arc::new);
     match &tier {
         Some(t) => log::info!(
             "tier mode active; spilling to host memory type {}",
@@ -346,6 +346,7 @@ pub fn instance_device_hook(name: &[u8]) -> vk::PFN_vkVoidFunction {
         }
         b"vkGetDeviceQueue" => void_fn!(get_device_queue),
         b"vkGetDeviceQueue2" => void_fn!(get_device_queue2),
+        b"vkQueueWaitIdle" => void_fn!(queue_wait_idle),
         b"vkDeviceWaitIdle" => void_fn!(device_wait_idle),
         b"vkGetDeviceMemoryCommitment" => void_fn!(get_device_memory_commitment),
         b"vkSetDeviceMemoryPriorityEXT" => void_fn!(set_device_memory_priority),
@@ -417,6 +418,7 @@ pub fn device_hook(name: &[u8], data: &DeviceData) -> vk::PFN_vkVoidFunction {
         b"vkGetDeviceQueue2" if data.sparse.is_some() && data.next.get_device_queue2.is_some() => {
             void_fn!(get_device_queue2)
         }
+        b"vkQueueWaitIdle" if data.sparse.is_some() => void_fn!(queue_wait_idle),
         b"vkDeviceWaitIdle" if data.sparse.is_some() => void_fn!(device_wait_idle),
         b"vkGetDeviceMemoryCommitment" if data.sparse.is_some() => {
             void_fn!(get_device_memory_commitment)
@@ -847,6 +849,37 @@ pub unsafe extern "system" fn get_device_queue2(
             }
         }
     }
+}
+
+/// Hook for `vkQueueWaitIdle` that serializes shared migrator queues and
+/// trips the device-lost circuit breaker if observed.
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn queue_wait_idle(queue: vk::Queue) -> vk::Result {
+    let Some(data) = device_data_for(queue) else {
+        return vk::Result::ERROR_UNKNOWN;
+    };
+    let res = if let Some(sparse) = &data.sparse {
+        let shared = guard_opt(|| sparse.shares_migrator_queue(queue)).unwrap_or(false);
+        if shared {
+            let _gate = sparse.submit_gate.lock();
+            // SAFETY: externally synchronized against layer-owned migrator queue work.
+            unsafe { (data.fp.queue_wait_idle)(queue) }
+        } else {
+            // SAFETY: forwarding unchanged.
+            unsafe { (data.fp.queue_wait_idle)(queue) }
+        }
+    } else {
+        // SAFETY: forwarding unchanged.
+        unsafe { (data.fp.queue_wait_idle)(queue) }
+    };
+    if res == vk::Result::ERROR_DEVICE_LOST {
+        if let Some(sparse) = &data.sparse {
+            guard((), || sparse.watchdog.mark_device_lost("vkQueueWaitIdle"));
+        }
+    }
+    res
 }
 
 /// Hook for `vkDeviceWaitIdle` that serializes against layer-owned queues.

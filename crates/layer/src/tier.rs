@@ -16,6 +16,10 @@ use crate::config::LayerConfig;
 use crate::memory::{BudgetProber, HostHugeImporter};
 
 const MIB: u64 = 1024 * 1024;
+/// System RAM safety cushion (1 GiB, capped at 12.5% of `MemTotal` on small hosts)
+/// preserved for the kernel, desktop compositor, and game CPU heap so pinned DMA
+/// host allocations do not drive Linux into `oom-killer`.
+pub const MAX_HOST_HEADROOM_BYTES: u64 = 1024 * MIB;
 
 /// Where an allocation's bytes are accounted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,15 +115,57 @@ pub fn sum_vram_limit_bytes(
     )
 }
 
+/// Computes the dynamic host spill pool limit in bytes from `MemTotal`,
+/// optional live `MemAvailable`, `cfg.host_fraction`, and `our_host_bytes`
+/// (pinned host RAM already owned by `vkpager`), avoiding self-usage feedback.
+#[must_use]
+pub fn compute_host_limit_bytes(
+    cfg: &LayerConfig,
+    total_ram_bytes: u64,
+    avail_ram_bytes: Option<u64>,
+    our_host_bytes: u64,
+) -> u64 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let configured = (total_ram_bytes as f64 * cfg.host_fraction) as u64;
+    let Some(avail) = avail_ram_bytes else {
+        return configured;
+    };
+    let headroom = (total_ram_bytes / 8).min(MAX_HOST_HEADROOM_BYTES);
+    let avail_cap = if avail >= headroom {
+        our_host_bytes.saturating_add(avail - headroom)
+    } else {
+        let emergency_floor = headroom / 2;
+        if avail >= emergency_floor {
+            our_host_bytes
+        } else {
+            our_host_bytes.saturating_sub(emergency_floor - avail)
+        }
+    };
+    configured.min(avail_cap)
+}
+
+/// Whether live `MemAvailable` is below the host RAM safety cushion.
+#[must_use]
+pub fn is_host_ram_pressured(total_ram_bytes: u64, avail_ram_bytes: Option<u64>) -> bool {
+    let Some(avail) = avail_ram_bytes else {
+        return false;
+    };
+    let headroom = (total_ram_bytes / 8).min(MAX_HOST_HEADROOM_BYTES);
+    avail < headroom
+}
+
 /// Per-device tiering state.
 pub struct Tier {
     fallback_type: u32,
     host_visible_mask: u32,
     device_only_fallback: Option<u32>,
     pure_device_local_mask: u32,
+    total_ram_bytes: u64,
     kinds: Vec<Kind>,
     incompatible: AtomicBool,
+    monitor_host_ram: AtomicBool,
     prober: Mutex<Option<(BudgetProber, Instant)>>,
+    last_host_poll: Mutex<Instant>,
     huge_importer: OnceLock<HostHugeImporter>,
     state: Mutex<State>,
 }
@@ -273,9 +319,12 @@ impl Tier {
             host_visible_mask,
             device_only_fallback,
             pure_device_local_mask: mask,
+            total_ram_bytes: ram,
             kinds,
             incompatible: AtomicBool::new(false),
+            monitor_host_ram: AtomicBool::new(false),
             prober: Mutex::new(None),
+            last_host_poll: Mutex::new(Instant::now()),
             huge_importer: OnceLock::new(),
             state: Mutex::new(State {
                 vram,
@@ -327,6 +376,7 @@ impl Tier {
     }
 
     fn maybe_refresh(&self) {
+        self.maybe_refresh_host();
         let prober = {
             let mut guard = self.prober.lock();
             let Some((p, last)) = guard.as_mut() else {
@@ -346,6 +396,65 @@ impl Tier {
                 new_total >> 20
             );
         }
+    }
+
+    /// Enables live `/proc/meminfo` (`MemAvailable`) polling for this device's
+    /// host spill pool (kept off in synthetic unit tests for determinism).
+    pub fn enable_host_ram_monitor(&self) {
+        self.monitor_host_ram.store(true, Ordering::Relaxed);
+        if let Some(avail) = crate::platform::available_ram_bytes() {
+            let _ = self.refresh_host_budget(crate::config::get(), Some(avail), 0);
+        }
+    }
+
+    fn maybe_refresh_host(&self) {
+        if !self.monitor_host_ram.load(Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut last = self.last_host_poll.lock();
+            if last.elapsed() < Duration::from_millis(500) {
+                return;
+            }
+            *last = Instant::now();
+        }
+        let Some(avail) = crate::platform::available_ram_bytes() else {
+            return;
+        };
+        let cfg = crate::config::get();
+        if let Some(new_host) = self.refresh_host_budget(cfg, Some(avail), 0) {
+            log::debug!(
+                "dynamic host RAM spill limit updated to {} MiB",
+                new_host >> 20
+            );
+        }
+    }
+
+    /// Total physical RAM bytes observed at device planning time.
+    #[must_use]
+    pub fn total_ram_bytes(&self) -> u64 {
+        self.total_ram_bytes
+    }
+
+    /// Recomputes the host spill pool limit from live `MemAvailable`, accounting
+    /// for `extra_host_bytes` (such as sparse host-RAM slabs). Applies 4 MiB
+    /// hysteresis and returns `Some(new_limit_bytes)` when updated.
+    pub fn refresh_host_budget(
+        &self,
+        cfg: &LayerConfig,
+        avail_ram_bytes: Option<u64>,
+        extra_host_bytes: u64,
+    ) -> Option<u64> {
+        let mut st = self.state.lock();
+        let our_host = st.host.used().saturating_add(extra_host_bytes);
+        let total_cap =
+            compute_host_limit_bytes(cfg, self.total_ram_bytes, avail_ram_bytes, our_host);
+        let tier_cap = total_cap.saturating_sub(extra_host_bytes);
+        if st.host.limit().abs_diff(tier_cap) >= 4 * MIB {
+            st.host.set_limit(tier_cap);
+            return Some(total_cap);
+        }
+        None
     }
 
     /// Recomputes per-heap VRAM limits from live `(budget, usage)` samples.
@@ -511,8 +620,9 @@ impl Tier {
         }
     }
 
-    /// Reserves host spill budget; false when the pool is full.
+    /// Reserves host spill budget; false when the pool is full or host RAM is exhausted.
     pub fn host_reserve(&self, size: u64) -> bool {
+        self.maybe_refresh_host();
         self.state.lock().host.try_reserve(size)
     }
 
@@ -810,5 +920,45 @@ mod tests {
         assert_eq!(t.pick_host_type_for_bits(0b10001), Some(4));
         // VRAM-only mask returns None.
         assert_eq!(t.pick_host_type_for_bits(0b00001), None);
+    }
+
+    #[test]
+    fn dynamic_host_limit_preserves_headroom_without_self_feedback() {
+        const GIB: u64 = 1024 * MIB;
+        let mut c = cfg(0.9);
+        c.host_fraction = 0.25; // 4 GiB configured cap on 16 GiB RAM
+
+        // Plenty of RAM (10 GiB available, 0 owned) -> full 4 GiB cap.
+        assert_eq!(
+            compute_host_limit_bytes(&c, 16 * GIB, Some(10 * GIB), 0),
+            4 * GIB
+        );
+        assert!(!is_host_ram_pressured(16 * GIB, Some(10 * GIB)));
+
+        // vkpager allocates 2 GiB (MemAvailable drops from 10 -> 8 GiB): no self-shrink.
+        assert_eq!(
+            compute_host_limit_bytes(&c, 16 * GIB, Some(8 * GIB), 2 * GIB),
+            4 * GIB
+        );
+
+        // External processes consume RAM so MemAvailable drops to 1.5 GiB while we own 2 GiB:
+        // headroom is 1 GiB -> cap clamps smoothly to 2 GiB + 0.5 GiB = 2.5 GiB.
+        assert_eq!(
+            compute_host_limit_bytes(&c, 16 * GIB, Some(1536 * MIB), 2 * GIB),
+            2560 * MIB
+        );
+
+        // MemAvailable drops below 1 GiB headroom (800 MiB) -> pool freezes at current 2 GiB.
+        assert!(is_host_ram_pressured(16 * GIB, Some(800 * MIB)));
+        assert_eq!(
+            compute_host_limit_bytes(&c, 16 * GIB, Some(800 * MIB), 2 * GIB),
+            2 * GIB
+        );
+
+        // Severe OOM pressure (200 MiB < 512 MiB emergency floor) -> shrinks below our_host.
+        assert_eq!(
+            compute_host_limit_bytes(&c, 16 * GIB, Some(200 * MIB), 2 * GIB),
+            2 * GIB - 312 * MIB
+        );
     }
 }

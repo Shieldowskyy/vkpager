@@ -25,19 +25,27 @@ pub fn is_vmem(raw: u64) -> bool {
     raw & VMEM_MASK == VMEM_TAG
 }
 
-/// Dedicated exact-sized driver backing allocated for one non-sparse resource
-/// bound to a virtual `VkDeviceMemory` (avoids materializing a 128-256 MiB
-/// sub-allocator chunk when sparse and non-sparse resources share a `vmem`).
-#[derive(Debug, Clone, Copy)]
+/// Dedicated or shared sub-range driver backing allocated for one or more
+/// non-sparse resources bound inside a virtual `VkDeviceMemory` (avoids
+/// materializing a 128-256 MiB sub-allocator chunk when sparse and non-sparse
+/// resources share a `vmem`, while preserving aliasing when placed sub-resources
+/// bind within the same region).
+#[derive(Debug, Clone)]
 pub struct SubBacking {
-    /// Driver `VkDeviceMemory` handle bound at offset 0 for this resource.
+    /// Driver `VkDeviceMemory` handle.
     pub memory: vk::DeviceMemory,
+    /// Actual driver `memory_type_index` used for `memory`.
+    pub memory_type_index: u32,
+    /// Logical start byte offset inside the parent `VirtualMem`.
+    pub vmem_offset: u64,
     /// Allocation size in bytes.
     pub size: u64,
     /// True when allocated in VRAM (counted against `pinned_vram_bytes`).
     pub in_vram: bool,
     /// Virtual `vmem` raw handle this sub-backing belongs to.
     pub vmem_handle: u64,
+    /// Live `(is_buffer, raw_handle)` resources currently sharing this backing.
+    pub owners: Vec<(bool, u64)>,
 }
 
 /// Virtual `VkDeviceMemory` record.
@@ -48,13 +56,55 @@ pub struct VirtualMem {
     pub memory_type_index: u32,
     /// Permitted `VkMemoryAllocateFlags` (e.g. `DEVICE_ADDRESS`) to replay on materialization.
     pub alloc_flags: vk::MemoryAllocateFlags,
-    /// Full-size real driver backing allocated lazily for aliasing non-sparse
-    /// resources: `(handle, actual_memory_type_index)`.
+    /// Set once placed-resource overlap or aliasing is observed on this `vmem`,
+    /// forcing subsequent compatible binds onto `real_backing` at exact offsets.
+    pub force_real_backing: bool,
+    /// Full-size real driver backing allocated lazily for aliasing or full-span
+    /// non-sparse resources: `(handle, actual_memory_type_index)`.
     pub real_backing: Option<(vk::DeviceMemory, u32)>,
     /// Sparse `AllocId`s whose lifetime is associated with this `vmem`.
     pub bound_allocs: Vec<AllocId>,
-    /// Non-sparse `(is_buffer, raw_handle)` keys owning per-resource `SubBacking`s.
-    pub sub_backings: Vec<(bool, u64)>,
+    /// Live `SubBacking` IDs belonging to this `vmem`.
+    pub sub_backing_ids: Vec<u64>,
+}
+
+/// Whether two half-open byte intervals `[a_off, a_off + a_size)` and
+/// `[b_off, b_off + b_size)` overlap.
+#[must_use]
+pub fn ranges_overlap(a_off: u64, a_size: u64, b_off: u64, b_size: u64) -> bool {
+    if a_size == 0 || b_size == 0 {
+        return false;
+    }
+    let a_end = a_off.saturating_add(a_size);
+    let b_end = b_off.saturating_add(b_size);
+    a_off < b_end && b_off < a_end
+}
+
+/// Whether `[inner_off, inner_off + inner_size)` lies completely inside
+/// `[outer_off, outer_off + outer_size)`.
+#[must_use]
+pub fn range_contains(outer_off: u64, outer_size: u64, inner_off: u64, inner_size: u64) -> bool {
+    inner_off >= outer_off
+        && inner_off.saturating_add(inner_size) <= outer_off.saturating_add(outer_size)
+}
+
+/// Whether any pair of non-empty `(offset, size)` byte intervals in `ranges` overlap.
+#[must_use]
+pub fn has_overlapping_ranges(ranges: &[(u64, u64)]) -> bool {
+    if ranges.len() < 2 {
+        return false;
+    }
+    let mut non_empty: Vec<(u64, u64)> = ranges
+        .iter()
+        .copied()
+        .filter(|&(_, sz)| sz > 0)
+        .map(|(off, sz)| (off, off.saturating_add(sz)))
+        .collect();
+    if non_empty.len() < 2 {
+        return false;
+    }
+    non_empty.sort_unstable_by_key(|&(start, _)| start);
+    non_empty.windows(2).any(|w| w[1].0 < w[0].1)
 }
 
 /// One sparse page/block of an `IMAGE_TILING_OPTIMAL` 2D image.
@@ -212,9 +262,20 @@ pub fn is_buffer_eligible(info: &vk::BufferCreateInfo<'_>, min_bytes: u64) -> bo
     if info.flags.intersects(disallowed_flags) {
         return false;
     }
-    // Pin BDA buffers (unobservable pointers) and UBOs (often host-mapped rings).
-    let disallowed_usage =
-        vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS | vk::BufferUsageFlags::UNIFORM_BUFFER;
+    // Pin BDA buffers (unobservable pointers), UBOs (often host-mapped rings),
+    // Ray Tracing BVH/SBT buffers, and descriptor buffers/heaps.
+    let descriptor_or_rt = vk::BufferUsageFlags::from_raw(
+        0x0000_0400 // VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
+            | 0x0008_0000 // VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+            | 0x0010_0000 // VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+            | 0x0020_0000 // VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT
+            | 0x0040_0000 // VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT
+            | 0x0400_0000 // VK_BUFFER_USAGE_PUSH_DESCRIPTORS_DESCRIPTOR_BUFFER_BIT_EXT
+            | 0x1000_0000, // VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT
+    );
+    let disallowed_usage = vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+        | vk::BufferUsageFlags::UNIFORM_BUFFER
+        | descriptor_or_rt;
     if info.usage.intersects(disallowed_usage) {
         return false;
     }
@@ -428,6 +489,42 @@ mod tests {
             .size(2 * 1024 * 1024)
             .usage(vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST);
         assert!(!is_buffer_eligible(&staging, 64 * 1024));
+
+        // Descriptor heap and Ray Tracing BVH storage buffers must never become sparse.
+        let desc_heap = vk::BufferCreateInfo::default().size(2 * 1024 * 1024).usage(
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::from_raw(0x1000_0000),
+        );
+        assert!(!is_buffer_eligible(&desc_heap, 64 * 1024));
+        let bvh_storage = vk::BufferCreateInfo::default().size(2 * 1024 * 1024).usage(
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::from_raw(0x0010_0000),
+        );
+        assert!(!is_buffer_eligible(&bvh_storage, 64 * 1024));
+    }
+
+    #[test]
+    fn range_overlap_containment_and_batch_detection() {
+        const MIB: u64 = 1024 * 1024;
+        // Adjacent VMA sub-allocations do not overlap.
+        assert!(!ranges_overlap(0, 4 * MIB, 4 * MIB, 4 * MIB));
+        assert!(!has_overlapping_ranges(&[
+            (4 * MIB, 4 * MIB),
+            (0, 4 * MIB),
+            (8 * MIB, 2 * MIB),
+        ]));
+
+        // Contained D3D12 placed buffer `[4 MiB, 12 MiB)` inside `[0, 16 MiB)`.
+        assert!(range_contains(0, 16 * MIB, 4 * MIB, 8 * MIB));
+        assert!(ranges_overlap(0, 16 * MIB, 4 * MIB, 8 * MIB));
+        assert!(has_overlapping_ranges(&[(4 * MIB, 8 * MIB), (0, 16 * MIB)]));
+
+        // Partial overlap `[0, 8 MiB)` and `[4 MiB, 16 MiB)`: overlaps, not contained.
+        assert!(ranges_overlap(0, 8 * MIB, 4 * MIB, 12 * MIB));
+        assert!(!range_contains(0, 8 * MIB, 4 * MIB, 12 * MIB));
+        assert!(has_overlapping_ranges(&[(0, 8 * MIB), (4 * MIB, 12 * MIB)]));
     }
 
     #[test]

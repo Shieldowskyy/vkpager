@@ -78,11 +78,12 @@ pinned (BDA usage or address taken, external memory/DRM modifier, any non-trivia
 (transfer-source-only buffer). Swapchain images are not created through `vkCreateImage`,
 so they are never tracked (and never move).
 
-**Not observed (gaps):** acceleration structures, transform feedback, conditional
-rendering, query-result copies, `vkCmdDraw*IndirectCountAMD` aliases,
-per-resource reads inside `VK_EXT_descriptor_buffer` (covered conservatively by
-the M8 sync guard below), and external sparse binds. Memory touched only that
-way looks unused, so eviction must not rely on this signal alone.
+- **Not observed (gaps):** transform feedback, conditional rendering,
+  query-result copies, and `vkCmdDraw*IndirectCountAMD` aliases. Memory touched
+  only that way looks unused, so eviction must not rely on this signal alone.
+  (`VK_KHR_acceleration_structure`, `VK_EXT_descriptor_buffer`,
+  `VK_EXT_descriptor_heap`, and application `vkQueueBindSparse` calls are
+  tracked and synchronized.)
 
 `VKPAGER_TRACE=file` writes the access stream; `vkpager_core::replay` feeds it
 into the policy deterministically.
@@ -110,10 +111,13 @@ In `VKPAGER_MODE=sparse`, `crates/layer/src/sparse/` layers asynchronous
   sizes, mip-tail-only images, and `CONCURRENT` images whose family list omits
   the migrator's transfer family). Mints synthetic virtual `VkDeviceMemory`
   handles (`0xFE56_4B50_...`) for pure `DEVICE_LOCAL` allocations. Non-aliasing
-  non-sparse resources sharing a sub-allocator `vmem` get an exact-sized
-  `SubBacking` bound at offset 0 (freed on resource destroy) so large VMA/DXVK
-  chunks are never double-allocated; `VK_IMAGE_CREATE_ALIAS_BIT` images
-  materialize a shared full-size backing with `memoryTypeBits` validation.
+  non-sparse resources sharing a sub-allocator `vmem` get a refcounted
+  `SubBacking` (freed once its last owning resource is destroyed) so large
+  VMA/DXVK chunks are never double-allocated, while contained D3D12 placed
+  sub-buffers share that `SubBacking` at exact relative offsets and overlapping,
+  full-span, `VK_IMAGE_CREATE_ALIAS_BIT`, or application `vkQueueBindSparse`
+  resources materialize a shared full-size `real_backing` with `memoryTypeBits`
+  validation.
 - `migrate.rs`: coordinates two timeline semaphores (`app_timeline` and
   `mig_timeline`) with strict lock order (`gpu_serial` -> `state` ->
   `submit_gate`; never waits under `state`). `wrap_queue_submit(2)` injects
@@ -140,11 +144,14 @@ pages 2D/3D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
 ## Policy tuning and safety nets (M7)
 
 - **Dynamic budgets & headroom**: `BudgetProber` samples `VK_EXT_memory_budget`
-  at most every 500 ms (on `Tier::admit` in `tier` mode, on `vkpager-migrate` in
-  `sparse` mode). Per-heap limits use
-  `min(fraction * avail, avail - headroom)` where `avail` subtracts only
-  untracked in-process VRAM (`heapUsage - ourVramBytes`) to avoid self-usage
-  feedback loops. A 4 MiB hysteresis prevents thrashing.
+  and `MemAvailable` (`/proc/meminfo`) at most every 500 ms (on `Tier::admit` /
+  `host_reserve` in `tier` mode, on `vkpager-migrate` in `sparse` mode).
+  Per-heap VRAM limits use `min(fraction * avail, avail - headroom)` where
+  `avail` subtracts only untracked in-process VRAM (`heapUsage - ourVramBytes`),
+  and host-RAM limits preserve up to 1 GiB (`min(1 GiB, MemTotal / 8)`) of free
+  system RAM without self-usage feedback so pinned DMA allocations cannot drive
+  Linux into `oom-killer` (dropping idle host-slab hysteresis to 0 under host
+  memory pressure). A 4 MiB hysteresis prevents thrashing.
 - **Watermarks, compaction & slab reclamation**: `core::PagePool` recycles the
   lowest free page index first (`BTreeSet`), packing live pages into lower
   16 MiB slabs. `Tiering::rebalance` drains VRAM from above `high_watermark`
@@ -159,9 +166,12 @@ pages 2D/3D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
   and `VkApplicationInfo::pApplicationName`.
 - **Watchdog & device-lost circuit breaker**: strict lock order
   `gpu_serial (0) -> state (1) -> submit_gate (2)`; timeline waits run outside
-  `state` and `submit_gate` with `VKPAGER_WATCHDOG_MS` timeout. Timeout or
-  `VK_ERROR_DEVICE_LOST` trips the watchdog permanently for the device and
-  avoids resetting potentially in-flight command buffers.
+  `state` with `VKPAGER_WATCHDOG_MS` windows. Heavy loading or shader-compile
+  dispatches extend the wait while `app_timeline` or `mig_timeline` advances
+  (and tolerate transient busy windows up to 3 consecutive zero-progress
+  windows), tripping the circuit breaker permanently only on sustained GPU
+  stalls or immediate `VK_ERROR_DEVICE_LOST`. Application `vkQueueBindSparse`
+  and shared-queue `vkQueueWaitIdle` calls are serialized under `submit_gate`.
 
 ## Compatibility layer fixes (M8)
 
@@ -183,10 +193,10 @@ pages 2D/3D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
   `vkSetDeviceMemoryPriorityEXT`, `vkMapMemory2(KHR)`, `vkUnmapMemory(2)(KHR)`,
   `vkGetDeviceMemoryOpaqueCaptureAddress(KHR)`, push-descriptor templates, and
   KHR indirect-count aliases.
-- **`VK_EXT_descriptor_buffer` sync guard**: when an app enables
-  `VK_EXT_descriptor_buffer`, `track.rs` hooks `vkCmdBindDescriptorBuffersEXT`
-  per command buffer (propagated across secondaries) and also records buffer/image
-  references from pipeline/event barriers for LRU accuracy. Only submits that
-  actually bound a descriptor buffer apply the conservative all-resource GPU
-  wait and busy-serial mark, avoiding false stalls on pure transfer or
-  non-descriptor-buffer submits.
+- **`VK_EXT_descriptor_buffer` & `VK_EXT_descriptor_heap` sync guard**: when an
+  app enables `VK_EXT_descriptor_buffer` or `VK_EXT_descriptor_heap`, `track.rs`
+  hooks `vkCmdBindDescriptorBuffersEXT`, `vkGetDescriptorEXT`,
+  `vkCmdBindResourceHeapEXT` (plus secondary descriptor-heap inheritance), and
+  `vkWriteResourceDescriptorsEXT`, recording exposed sparse images and buffer/image
+  barrier references. Only submits that actually bound a descriptor buffer or
+  resource heap apply the scoped bindless GPU wait and busy-serial mark.

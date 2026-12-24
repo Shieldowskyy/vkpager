@@ -57,12 +57,13 @@ unsafe fn try_create(
         ((*link).next_get_device_proc_addr, next_link)
     };
 
-    // Collect application queue counts and extension flags before any augmentation.
+    // Collect application queue counts and bindless extension flags before any augmentation.
     // SAFETY: `info` is valid for the call.
-    let (app_queues, has_descriptor_buffer) = unsafe {
+    let (app_queues, has_bindless_descriptors) = unsafe {
         (
             crate::sparse::caps::collect_app_queue_counts(&*info),
-            crate::sparse::caps::has_enabled_extension(&*info, c"VK_EXT_descriptor_buffer"),
+            crate::sparse::caps::has_enabled_extension(&*info, c"VK_EXT_descriptor_buffer")
+                || crate::sparse::caps::has_enabled_extension(&*info, c"VK_EXT_descriptor_heap"),
         )
     };
     let sparse_caps = crate::sparse::caps::detect(
@@ -70,7 +71,7 @@ unsafe fn try_create(
         &instance,
         physical_device,
         &app_queues,
-        has_descriptor_buffer,
+        has_bindless_descriptors,
     );
 
     let (result, used_caps) = if let Some(caps) = sparse_caps {
@@ -117,6 +118,7 @@ unsafe fn try_create(
         let device_key = ffi::dispatch_key(vk::Handle::as_raw(handle) as usize);
         let (tier, budget_prober) = crate::memory::build_tier(&instance, physical_device);
         if let Some(t) = &tier {
+            t.enable_host_ram_monitor();
             if let Some(imp) = crate::memory::HostHugeImporter::probe(
                 &instance,
                 physical_device,
@@ -137,7 +139,7 @@ unsafe fn try_create(
                 next_gdpa,
                 caps,
                 app_queues,
-                t,
+                std::sync::Arc::clone(t),
                 budget_prober,
             ),
             _ => None,

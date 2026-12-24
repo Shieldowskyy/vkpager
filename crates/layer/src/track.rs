@@ -494,6 +494,23 @@ unsafe fn bind_buffers2(
     let res = if has_special {
         let mut status = OK;
         if let (Some(s), Some(tier)) = (&d.sparse, &d.tier) {
+            if entries.len() > 1 {
+                let mut batch_ranges = Vec::with_capacity(entries.len());
+                for i in entries {
+                    let vmem_raw = i.memory.as_raw();
+                    if crate::sparse::resource::is_vmem(vmem_raw)
+                        && !s.is_sparse_buffer(i.buffer.as_raw())
+                    {
+                        let mut req = vk::MemoryRequirements::default();
+                        // SAFETY: `device` and `i.buffer` are valid.
+                        unsafe {
+                            (d.fp.get_buffer_memory_requirements)(device, i.buffer, &mut req)
+                        };
+                        batch_ranges.push((vmem_raw, i.memory_offset, req.size, false));
+                    }
+                }
+                s.precheck_batch_aliasing(&batch_ranges);
+            }
             for i in entries {
                 let r = if let Some(sr) = s.try_bind_sparse_buffer(i.buffer, i.memory) {
                     sr
@@ -732,6 +749,24 @@ unsafe fn bind_images2(
     let res = if has_special {
         let mut status = OK;
         if let (Some(s), Some(tier)) = (&d.sparse, &d.tier) {
+            if entries.len() > 1 {
+                let mut batch_ranges = Vec::with_capacity(entries.len());
+                for i in entries {
+                    let vmem_raw = i.memory.as_raw();
+                    let img_raw = i.image.as_raw();
+                    if vmem_raw != 0
+                        && crate::sparse::resource::is_vmem(vmem_raw)
+                        && !s.is_sparse_image(img_raw)
+                    {
+                        let mut req = vk::MemoryRequirements::default();
+                        // SAFETY: `device` and `i.image` are valid.
+                        unsafe { (d.fp.get_image_memory_requirements)(device, i.image, &mut req) };
+                        let explicit_alias = s.state.lock().aliasing_images.contains(&img_raw);
+                        batch_ranges.push((vmem_raw, i.memory_offset, req.size, explicit_alias));
+                    }
+                }
+                s.precheck_batch_aliasing(&batch_ranges);
+            }
             for i in entries {
                 let r = if i.memory.as_raw() != 0 {
                     if let Some(sr) = s.try_bind_sparse_image(i.image, i.memory) {
@@ -1056,12 +1091,125 @@ hook!(free_command_buffers, FreeCommandBuffers, vk::PFN_vkFreeCommandBuffers,
         let raw: Vec<u64> = slice(cmds, count).iter().map(|c| c.as_raw()).collect();
         t.tracker.free_cmds(pool.as_raw(), &raw);
     } });
+const STYPE_IMAGE_DESCRIPTOR_INFO_EXT: vk::StructureType =
+    vk::StructureType::from_raw(1_000_135_001);
+const STYPE_RESOURCE_DESCRIPTOR_INFO_EXT: vk::StructureType =
+    vk::StructureType::from_raw(1_000_135_002);
+const STYPE_CMD_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT: vk::StructureType =
+    vk::StructureType::from_raw(1_000_135_010);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct HostAddressRangeEXT {
+    address: *mut c_void,
+    size: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct DeviceAddressRangeEXT {
+    address: vk::DeviceAddress,
+    size: vk::DeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ImageDescriptorInfoEXT<'a> {
+    s_type: vk::StructureType,
+    p_next: *const c_void,
+    p_view: *const vk::ImageViewCreateInfo<'a>,
+    layout: vk::ImageLayout,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) union ResourceDescriptorDataEXT<'a> {
+    p_image: *const ImageDescriptorInfoEXT<'a>,
+    p_raw: *const c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct ResourceDescriptorInfoEXT<'a> {
+    s_type: vk::StructureType,
+    p_next: *const c_void,
+    ty: vk::DescriptorType,
+    data: ResourceDescriptorDataEXT<'a>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct BindHeapInfoEXT {
+    s_type: vk::StructureType,
+    p_next: *const c_void,
+    heap_range: DeviceAddressRangeEXT,
+    reserved_range_offset: vk::DeviceSize,
+    reserved_range_size: vk::DeviceSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CommandBufferInheritanceDescriptorHeapInfoEXT {
+    s_type: vk::StructureType,
+    p_next: *const c_void,
+    p_sampler_heap_bind_info: *const BindHeapInfoEXT,
+    p_resource_heap_bind_info: *const BindHeapInfoEXT,
+}
+
+type PfnVkWriteResourceDescriptorsEXT = unsafe extern "system" fn(
+    device: vk::Device,
+    resource_count: u32,
+    p_resources: *const ResourceDescriptorInfoEXT<'_>,
+    p_descriptors: *const HostAddressRangeEXT,
+) -> vk::Result;
+
+type PfnVkCmdBindResourceHeapEXT = unsafe extern "system" fn(
+    command_buffer: vk::CommandBuffer,
+    p_bind_info: *const BindHeapInfoEXT,
+);
+
+unsafe fn cmd_inherits_descriptor_heap(info: *const vk::CommandBufferBeginInfo<'_>) -> bool {
+    if info.is_null() {
+        return false;
+    }
+    // SAFETY: `info` is valid for `vkBeginCommandBuffer`.
+    let inh = unsafe { (*info).p_inheritance_info };
+    if inh.is_null() {
+        return false;
+    }
+    // SAFETY: `inh` is non-null and points to a valid `VkCommandBufferInheritanceInfo`.
+    let mut p = unsafe { (*inh).p_next };
+    while !p.is_null() {
+        let base = p.cast::<vk::BaseInStructure<'_>>();
+        // SAFETY: valid Vulkan `pNext` chain nodes start with `sType`/`pNext`.
+        let (s_type, next) = unsafe { ((*base).s_type, (*base).p_next) };
+        if s_type == STYPE_CMD_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT {
+            let dh = p.cast::<CommandBufferInheritanceDescriptorHeapInfoEXT>();
+            // SAFETY: matched `VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT`.
+            let res_heap = unsafe { (*dh).p_resource_heap_bind_info };
+            if !res_heap.is_null() {
+                return true;
+            }
+        }
+        p = next.cast();
+    }
+    false
+}
+
 hook!(reset_command_buffer, ResetCommandBuffer, vk::PFN_vkResetCommandBuffer,
     (cmd: vk::CommandBuffer, flags: vk::CommandBufferResetFlags) -> vk::Result, ERR,
     |d, t, res| { if res == OK { t.tracker.reset_cmd(cmd.as_raw()); } });
 hook!(begin_command_buffer, BeginCommandBuffer, vk::PFN_vkBeginCommandBuffer,
-    (cmd: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result, ERR,
-    |d, t, res| { if res == OK { t.tracker.reset_cmd(cmd.as_raw()); } });
+(cmd: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result, ERR,
+|d, t, res| {
+    if res == OK {
+        t.tracker.reset_cmd(cmd.as_raw());
+        // SAFETY: `info` is valid across `vkBeginCommandBuffer`.
+        if unsafe { cmd_inherits_descriptor_heap(info) } {
+            t.tracker.cmd_uses_descriptor_buffer(cmd.as_raw());
+        }
+    }
+});
 hook!(reset_command_pool, ResetCommandPool, vk::PFN_vkResetCommandPool,
     (device: vk::Device, pool: vk::CommandPool, flags: vk::CommandPoolResetFlags) -> vk::Result, ERR,
     |d, t, res| { if res == OK { t.tracker.reset_pool(pool.as_raw()); } });
@@ -1121,6 +1269,58 @@ cmd_hook!(cmd_bind_descriptor_buffers_ext, CmdBindDescriptorBuffersEXT, vk::PFN_
 |t, c| {
     if buffer_count > 0 {
         t.tracker.cmd_uses_descriptor_buffer(c);
+    }
+});
+
+cmd_hook!(cmd_bind_resource_heap_ext, CmdBindResourceHeapEXT, PfnVkCmdBindResourceHeapEXT,
+(bind_info: *const BindHeapInfoEXT),
+|t, c| {
+    if !bind_info.is_null() {
+        // SAFETY: `bind_info` is non-null for `vkCmdBindResourceHeapEXT`.
+        let size = unsafe { (*bind_info).heap_range.size };
+        if size > 0 {
+            t.tracker.cmd_uses_descriptor_buffer(c);
+        }
+    }
+});
+
+hook!(write_resource_descriptors_ext, WriteResourceDescriptorsEXT, PfnVkWriteResourceDescriptorsEXT,
+(device: vk::Device, resource_count: u32, resources: *const ResourceDescriptorInfoEXT<'_>, descriptors: *const HostAddressRangeEXT) -> vk::Result, ERR,
+|d, t, res| {
+    if res != OK || resources.is_null() || resource_count == 0 {
+        return;
+    }
+    let Some(sparse) = d.sparse.as_ref() else {
+        return;
+    };
+    // SAFETY: caller provides `resource_count` valid `VkResourceDescriptorInfoEXT` structs.
+    for r in unsafe { slice(resources, resource_count) } {
+        if r.s_type != STYPE_RESOURCE_DESCRIPTOR_INFO_EXT {
+            continue;
+        }
+        let is_img = matches!(
+            r.ty,
+            vk::DescriptorType::SAMPLED_IMAGE
+                | vk::DescriptorType::COMBINED_IMAGE_SAMPLER
+                | vk::DescriptorType::STORAGE_IMAGE
+                | vk::DescriptorType::INPUT_ATTACHMENT
+        );
+        if !is_img {
+            continue;
+        }
+        // SAFETY: image descriptor types populate `r.data.p_image`.
+        unsafe {
+            let p_img = r.data.p_image;
+            if !p_img.is_null() && (*p_img).s_type == STYPE_IMAGE_DESCRIPTOR_INFO_EXT {
+                let p_view = (*p_img).p_view;
+                if !p_view.is_null() {
+                    let raw_image = (*p_view).image.as_raw();
+                    if raw_image != 0 {
+                        sparse.note_descriptor_image(raw_image);
+                    }
+                }
+            }
+        }
     }
 });
 
@@ -1576,7 +1776,7 @@ pub unsafe extern "system" fn queue_submit(
         })
         .unwrap_or_else(|| unsafe { next(queue, n, submits, fence) });
         if res == OK {
-            guard((), || t.record_submit_trace(&access, d.tier.as_ref()));
+            guard((), || t.record_submit_trace(&access, d.tier.as_deref()));
         }
         t.add_time(start.elapsed());
         return res;
@@ -1591,7 +1791,7 @@ pub unsafe extern "system" fn queue_submit(
                     .flat_map(|s| slice(s.p_command_buffers, s.command_buffer_count))
                     .map(|c| c.as_raw())
                     .collect();
-                t.on_submit(&cmds, d.tier.as_ref());
+                t.on_submit(&cmds, d.tier.as_deref());
             }
         }
     });
@@ -1635,7 +1835,7 @@ unsafe fn handle_submit2(
         })
         .unwrap_or_else(|| unsafe { next(queue, n, submits, fence) });
         if res == OK {
-            guard((), || t.record_submit_trace(&access, d.tier.as_ref()));
+            guard((), || t.record_submit_trace(&access, d.tier.as_deref()));
         }
         t.add_time(start.elapsed());
         return res;
@@ -1645,7 +1845,7 @@ unsafe fn handle_submit2(
     guard((), || {
         if res == OK {
             let cmds = unsafe { submit2_cmds(n, submits) };
-            t.on_submit(&cmds, d.tier.as_ref());
+            t.on_submit(&cmds, d.tier.as_deref());
         }
     });
     t.add_time(start.elapsed());
@@ -1676,6 +1876,291 @@ pub unsafe extern "system" fn queue_submit2_khr(
     fence: vk::Fence,
 ) -> vk::Result {
     unsafe { handle_submit2(Fn::QueueSubmit2KHR, queue, n, submits, fence) }
+}
+
+unsafe fn bind_sparse_infos_have_vmem(infos: &[vk::BindSparseInfo<'_>]) -> bool {
+    for bi in infos {
+        for bb in unsafe { slice(bi.p_buffer_binds, bi.buffer_bind_count) } {
+            for b in unsafe { slice(bb.p_binds, bb.bind_count) } {
+                if crate::sparse::resource::is_vmem(b.memory.as_raw()) {
+                    return true;
+                }
+            }
+        }
+        for ob in unsafe { slice(bi.p_image_opaque_binds, bi.image_opaque_bind_count) } {
+            for b in unsafe { slice(ob.p_binds, ob.bind_count) } {
+                if crate::sparse::resource::is_vmem(b.memory.as_raw()) {
+                    return true;
+                }
+            }
+        }
+        for ib in unsafe { slice(bi.p_image_binds, bi.image_bind_count) } {
+            for b in unsafe { slice(ib.p_binds, ib.bind_count) } {
+                if crate::sparse::resource::is_vmem(b.memory.as_raw()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+unsafe fn record_app_sparse_binds(t: &Track, infos: &[vk::BindSparseInfo<'_>]) {
+    for bi in infos {
+        for bb in unsafe { slice(bi.p_buffer_binds, bi.buffer_bind_count) } {
+            for b in unsafe { slice(bb.p_binds, bb.bind_count) } {
+                if b.memory.as_raw() != 0 {
+                    t.tracker.bind_buffer(bb.buffer.as_raw(), b.memory.as_raw());
+                }
+            }
+        }
+        for ob in unsafe { slice(bi.p_image_opaque_binds, bi.image_opaque_bind_count) } {
+            for b in unsafe { slice(ob.p_binds, ob.bind_count) } {
+                if b.memory.as_raw() != 0 {
+                    t.tracker.bind_image(ob.image.as_raw(), b.memory.as_raw());
+                }
+            }
+        }
+        for ib in unsafe { slice(bi.p_image_binds, bi.image_bind_count) } {
+            for b in unsafe { slice(ib.p_binds, ib.bind_count) } {
+                if b.memory.as_raw() != 0 {
+                    t.tracker.bind_image(ib.image.as_raw(), b.memory.as_raw());
+                }
+            }
+        }
+    }
+}
+
+struct PatchedBindBatch<'a> {
+    // Backing slices kept alive for the raw pointers in `*_infos` across `vkQueueBindSparse`.
+    _buf_binds: Vec<Vec<vk::SparseMemoryBind>>,
+    _opaque_binds: Vec<Vec<vk::SparseMemoryBind>>,
+    _img_binds: Vec<Vec<vk::SparseImageMemoryBind>>,
+    buf_infos: Vec<vk::SparseBufferMemoryBindInfo<'a>>,
+    opaque_infos: Vec<vk::SparseImageOpaqueMemoryBindInfo<'a>>,
+    img_infos: Vec<vk::SparseImageMemoryBindInfo<'a>>,
+}
+
+unsafe fn materialize_and_submit_app_sparse(
+    d: &DeviceData,
+    sparse: &crate::sparse::SparseEngine,
+    tier: &crate::tier::Tier,
+    next: vk::PFN_vkQueueBindSparse,
+    queue: vk::Queue,
+    infos: &[vk::BindSparseInfo<'_>],
+    fence: vk::Fence,
+) -> vk::Result {
+    let device = sparse.migrator.device;
+    let mut batches: Vec<PatchedBindBatch<'_>> = Vec::with_capacity(infos.len());
+
+    // Materialize virtual `vmem` tile pools BEFORE locking `submit_gate` (Lock 2).
+    for bi in infos {
+        let orig_bufs = unsafe { slice(bi.p_buffer_binds, bi.buffer_bind_count) };
+        let orig_opaques = unsafe { slice(bi.p_image_opaque_binds, bi.image_opaque_bind_count) };
+        let orig_imgs = unsafe { slice(bi.p_image_binds, bi.image_bind_count) };
+
+        let mut buf_binds = Vec::with_capacity(orig_bufs.len());
+        for bb in orig_bufs {
+            let binds_slice = unsafe { slice(bb.p_binds, bb.bind_count) };
+            let mut req_bits = None;
+            let mut patched = Vec::with_capacity(binds_slice.len());
+            for &b in binds_slice {
+                let mut nb = b;
+                if crate::sparse::resource::is_vmem(b.memory.as_raw()) {
+                    let bits = *req_bits.get_or_insert_with(|| {
+                        let mut req = vk::MemoryRequirements::default();
+                        unsafe {
+                            (d.fp.get_buffer_memory_requirements)(device, bb.buffer, &mut req)
+                        };
+                        req.memory_type_bits
+                    });
+                    match sparse
+                        .materialize_for_external_sparse(device, &d.fp, tier, b.memory, bits)
+                    {
+                        Ok(real) => nb.memory = real,
+                        Err(e) => return e,
+                    }
+                }
+                patched.push(nb);
+            }
+            buf_binds.push(patched);
+        }
+
+        let mut opaque_binds = Vec::with_capacity(orig_opaques.len());
+        for ob in orig_opaques {
+            let binds_slice = unsafe { slice(ob.p_binds, ob.bind_count) };
+            let mut req_bits = None;
+            let mut patched = Vec::with_capacity(binds_slice.len());
+            for &b in binds_slice {
+                let mut nb = b;
+                if crate::sparse::resource::is_vmem(b.memory.as_raw()) {
+                    let bits = *req_bits.get_or_insert_with(|| {
+                        let mut req = vk::MemoryRequirements::default();
+                        unsafe { (d.fp.get_image_memory_requirements)(device, ob.image, &mut req) };
+                        req.memory_type_bits
+                    });
+                    match sparse
+                        .materialize_for_external_sparse(device, &d.fp, tier, b.memory, bits)
+                    {
+                        Ok(real) => nb.memory = real,
+                        Err(e) => return e,
+                    }
+                }
+                patched.push(nb);
+            }
+            opaque_binds.push(patched);
+        }
+
+        let mut img_binds = Vec::with_capacity(orig_imgs.len());
+        for ib in orig_imgs {
+            let binds_slice = unsafe { slice(ib.p_binds, ib.bind_count) };
+            let mut req_bits = None;
+            let mut patched = Vec::with_capacity(binds_slice.len());
+            for &b in binds_slice {
+                let mut nb = b;
+                if crate::sparse::resource::is_vmem(b.memory.as_raw()) {
+                    let bits = *req_bits.get_or_insert_with(|| {
+                        let mut req = vk::MemoryRequirements::default();
+                        unsafe { (d.fp.get_image_memory_requirements)(device, ib.image, &mut req) };
+                        req.memory_type_bits
+                    });
+                    match sparse
+                        .materialize_for_external_sparse(device, &d.fp, tier, b.memory, bits)
+                    {
+                        Ok(real) => nb.memory = real,
+                        Err(e) => return e,
+                    }
+                }
+                patched.push(nb);
+            }
+            img_binds.push(patched);
+        }
+
+        let buf_infos: Vec<vk::SparseBufferMemoryBindInfo<'_>> = orig_bufs
+            .iter()
+            .zip(buf_binds.iter())
+            .map(|(orig, vec)| vk::SparseBufferMemoryBindInfo {
+                buffer: orig.buffer,
+                bind_count: u32::try_from(vec.len()).unwrap_or(0),
+                p_binds: vec.as_ptr(),
+                _marker: std::marker::PhantomData,
+            })
+            .collect();
+        let opaque_infos: Vec<vk::SparseImageOpaqueMemoryBindInfo<'_>> = orig_opaques
+            .iter()
+            .zip(opaque_binds.iter())
+            .map(|(orig, vec)| vk::SparseImageOpaqueMemoryBindInfo {
+                image: orig.image,
+                bind_count: u32::try_from(vec.len()).unwrap_or(0),
+                p_binds: vec.as_ptr(),
+                _marker: std::marker::PhantomData,
+            })
+            .collect();
+        let img_infos: Vec<vk::SparseImageMemoryBindInfo<'_>> = orig_imgs
+            .iter()
+            .zip(img_binds.iter())
+            .map(|(orig, vec)| vk::SparseImageMemoryBindInfo {
+                image: orig.image,
+                bind_count: u32::try_from(vec.len()).unwrap_or(0),
+                p_binds: vec.as_ptr(),
+                _marker: std::marker::PhantomData,
+            })
+            .collect();
+
+        batches.push(PatchedBindBatch {
+            _buf_binds: buf_binds,
+            _opaque_binds: opaque_binds,
+            _img_binds: img_binds,
+            buf_infos,
+            opaque_infos,
+            img_infos,
+        });
+    }
+
+    let mut top_infos: Vec<vk::BindSparseInfo<'_>> = Vec::with_capacity(infos.len());
+    for (orig, b) in infos.iter().zip(batches.iter()) {
+        let mut patched = *orig;
+        patched.buffer_bind_count = u32::try_from(b.buf_infos.len()).unwrap_or(0);
+        patched.p_buffer_binds = if b.buf_infos.is_empty() {
+            std::ptr::null()
+        } else {
+            b.buf_infos.as_ptr()
+        };
+        patched.image_opaque_bind_count = u32::try_from(b.opaque_infos.len()).unwrap_or(0);
+        patched.p_image_opaque_binds = if b.opaque_infos.is_empty() {
+            std::ptr::null()
+        } else {
+            b.opaque_infos.as_ptr()
+        };
+        patched.image_bind_count = u32::try_from(b.img_infos.len()).unwrap_or(0);
+        patched.p_image_binds = if b.img_infos.is_empty() {
+            std::ptr::null()
+        } else {
+            b.img_infos.as_ptr()
+        };
+        top_infos.push(patched);
+    }
+
+    let _gate = sparse.submit_gate.lock();
+    // SAFETY: `batches` and `top_infos` stay alive across `next`, and `submit_gate`
+    // serializes queue access against `vkpager-migrate`.
+    unsafe {
+        next(
+            queue,
+            u32::try_from(top_infos.len()).unwrap_or(0),
+            top_infos.as_ptr(),
+            fence,
+        )
+    }
+}
+
+/// Hook for `vkQueueBindSparse` (serializes queue access against `vkpager-migrate`
+/// and translates virtual `vmem` tile-pool handles for application-owned sparse resources).
+///
+/// # Safety
+/// Called by the loader with valid Vulkan arguments.
+pub unsafe extern "system" fn queue_bind_sparse(
+    queue: vk::Queue,
+    bind_info_count: u32,
+    p_bind_info: *const vk::BindSparseInfo<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    let Some(d) = device_data_for(queue) else {
+        return ERR;
+    };
+    let Some(next) = (unsafe {
+        d.track_next
+            .get::<vk::PFN_vkQueueBindSparse>(Fn::QueueBindSparse)
+    }) else {
+        return ERR;
+    };
+    let infos = unsafe { slice(p_bind_info, bind_info_count) };
+    let res = if let (Some(sparse), Some(tier)) = (&d.sparse, &d.tier) {
+        let has_vmem = guard_opt(|| unsafe { bind_sparse_infos_have_vmem(infos) }).unwrap_or(false);
+        let r = if has_vmem {
+            guard_opt(|| unsafe {
+                materialize_and_submit_app_sparse(&d, sparse, tier, next, queue, infos, fence)
+            })
+            .unwrap_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+        } else {
+            let _gate = sparse.submit_gate.lock();
+            unsafe { next(queue, bind_info_count, p_bind_info, fence) }
+        };
+        if r == vk::Result::ERROR_DEVICE_LOST {
+            guard((), || sparse.watchdog.mark_device_lost("vkQueueBindSparse"));
+        }
+        r
+    } else {
+        unsafe { next(queue, bind_info_count, p_bind_info, fence) }
+    };
+    if let Some(t) = d.track.as_ref() {
+        let start = Instant::now();
+        if res == OK {
+            guard((), || unsafe { record_app_sparse_binds(t, infos) });
+        }
+        t.add_time(start.elapsed());
+    }
+    res
 }
 
 table! {
@@ -1725,6 +2210,8 @@ table! {
     CmdPushDescriptorSetWithTemplateKHR => "vkCmdPushDescriptorSetWithTemplateKHR" => cmd_push_descriptor_set_with_template_khr,
     CmdBindDescriptorBuffersEXT => "vkCmdBindDescriptorBuffersEXT" => cmd_bind_descriptor_buffers_ext,
     GetDescriptorEXT => "vkGetDescriptorEXT" => get_descriptor_ext,
+    CmdBindResourceHeapEXT => "vkCmdBindResourceHeapEXT" => cmd_bind_resource_heap_ext,
+    WriteResourceDescriptorsEXT => "vkWriteResourceDescriptorsEXT" => write_resource_descriptors_ext,
     CreateAccelerationStructureKHR => "vkCreateAccelerationStructureKHR" => create_acceleration_structure_khr,
     DestroyAccelerationStructureKHR => "vkDestroyAccelerationStructureKHR" => destroy_acceleration_structure_khr,
     CmdBuildAccelerationStructuresKHR => "vkCmdBuildAccelerationStructuresKHR" => cmd_build_acceleration_structures_khr,
@@ -1778,6 +2265,7 @@ table! {
     QueueSubmit => "vkQueueSubmit" => queue_submit,
     QueueSubmit2 => "vkQueueSubmit2" => queue_submit2,
     QueueSubmit2KHR => "vkQueueSubmit2KHR" => queue_submit2_khr,
+    QueueBindSparse => "vkQueueBindSparse" => queue_bind_sparse,
 }
 
 #[allow(dead_code)]
@@ -1836,5 +2324,62 @@ mod tests {
         assert_eq!(access.images, vec![20]);
         let mems: Vec<u64> = access.memories.iter().map(|m| m.handle).collect();
         assert_eq!(mems, vec![100, 200]);
+    }
+
+    #[test]
+    fn detects_descriptor_heap_inheritance_and_vmem_in_sparse_binds() {
+        let heap_bind = BindHeapInfoEXT {
+            s_type: vk::StructureType::from_raw(1_000_135_003),
+            p_next: std::ptr::null(),
+            heap_range: DeviceAddressRangeEXT {
+                address: 0x1000_0000,
+                size: 65_536,
+            },
+            reserved_range_offset: 0,
+            reserved_range_size: 4096,
+        };
+        let dh_inh = CommandBufferInheritanceDescriptorHeapInfoEXT {
+            s_type: STYPE_CMD_INHERITANCE_DESCRIPTOR_HEAP_INFO_EXT,
+            p_next: std::ptr::null(),
+            p_sampler_heap_bind_info: std::ptr::null(),
+            p_resource_heap_bind_info: std::ptr::from_ref(&heap_bind),
+        };
+        let inh = vk::CommandBufferInheritanceInfo {
+            p_next: std::ptr::from_ref(&dh_inh).cast(),
+            ..Default::default()
+        };
+        let begin = vk::CommandBufferBeginInfo::default().inheritance_info(&inh);
+        // SAFETY: valid stack chain matching `VkCommandBufferBeginInfo`.
+        assert!(unsafe { cmd_inherits_descriptor_heap(&begin) });
+
+        let vmem = crate::sparse::resource::make_vmem_handle(7);
+        let real_mem = vk::DeviceMemory::from_raw(0x1234);
+        let binds_real = [vk::SparseMemoryBind {
+            resource_offset: 0,
+            size: 65_536,
+            memory: real_mem,
+            memory_offset: 0,
+            flags: vk::SparseMemoryBindFlags::empty(),
+        }];
+        let buf_info_real = [vk::SparseBufferMemoryBindInfo::default()
+            .buffer(vk::Buffer::from_raw(1))
+            .binds(&binds_real)];
+        let info_real = [vk::BindSparseInfo::default().buffer_binds(&buf_info_real)];
+        // SAFETY: valid slices.
+        assert!(!unsafe { bind_sparse_infos_have_vmem(&info_real) });
+
+        let binds_vmem = [vk::SparseMemoryBind {
+            resource_offset: 0,
+            size: 65_536,
+            memory: vmem,
+            memory_offset: 0,
+            flags: vk::SparseMemoryBindFlags::empty(),
+        }];
+        let opaque_info = [vk::SparseImageOpaqueMemoryBindInfo::default()
+            .image(vk::Image::from_raw(2))
+            .binds(&binds_vmem)];
+        let info_vmem = [vk::BindSparseInfo::default().image_opaque_binds(&opaque_info)];
+        // SAFETY: valid slices.
+        assert!(unsafe { bind_sparse_infos_have_vmem(&info_vmem) });
     }
 }

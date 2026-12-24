@@ -456,20 +456,42 @@ impl Migrator {
         let idx = self.next_slot.fetch_add(1, Ordering::Relaxed) % self.slots.len();
         let target = self.slots[idx].in_flight_mig.load(Ordering::Acquire);
         if target > 0 {
-            let cur = self.query_counter(self.mig_timeline);
-            if target > cur {
-                let wr = self.wait_counter(self.mig_timeline, target, watchdog.timeout_ns());
-                let after = self.query_counter(self.mig_timeline);
-                if !watchdog.check_wait_result(wr, target, after) {
-                    return Err(if watchdog.is_device_lost() {
-                        vk::Result::ERROR_DEVICE_LOST
-                    } else {
-                        wr
-                    });
-                }
-            }
+            self.wait_mig_guarded(target, watchdog)?;
         }
         Ok(idx)
+    }
+
+    /// Waits on the CPU until `mig_timeline >= target` using [`Watchdog::evaluate_wait`]
+    /// so heavy loading/shader-compile dispatches extend the wait while the GPU
+    /// makes progress or stays within the consecutive stall budget.
+    ///
+    /// Must be called WITHOUT holding `state` (and outside `submit_gate` unless
+    /// `target` and all `app_timeline` dependencies were already submitted).
+    pub fn wait_mig_guarded(&self, target: u64, watchdog: &Watchdog) -> Result<(), vk::Result> {
+        if target == 0 {
+            return Ok(());
+        }
+        let mut prev_mig = self.query_counter(self.mig_timeline);
+        if prev_mig >= target {
+            return Ok(());
+        }
+        let mut prev_app = self.query_counter(self.app_timeline);
+        let mut ext = 0u32;
+        loop {
+            let wr = self.wait_counter(self.mig_timeline, target, watchdog.timeout_ns());
+            let cur_mig = self.query_counter(self.mig_timeline);
+            let cur_app = self.query_counter(self.app_timeline);
+            match watchdog.evaluate_wait(wr, target, (prev_app, prev_mig), (cur_app, cur_mig), ext)
+            {
+                crate::safety::WaitOutcome::Ready => return Ok(()),
+                crate::safety::WaitOutcome::Retry => {
+                    prev_app = cur_app;
+                    prev_mig = cur_mig;
+                    ext = ext.saturating_add(1);
+                }
+                crate::safety::WaitOutcome::Tripped(err) => return Err(err),
+            }
+        }
     }
 
     /// Reads the current GPU counter value of `sem`.

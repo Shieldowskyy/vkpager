@@ -100,9 +100,22 @@ pub unsafe fn free_hugepage_ram(ptr: *mut c_void, len: usize) {
 /// Total physical RAM in bytes, if the platform can tell.
 #[must_use]
 pub fn total_ram_bytes() -> Option<u64> {
+    meminfo_ram_bytes().map(|(total, _)| total)
+}
+
+/// Currently available system RAM in bytes (`MemAvailable`, reclaimable without
+/// swapping or triggering OOM), if the platform can tell.
+#[must_use]
+pub fn available_ram_bytes() -> Option<u64> {
+    meminfo_ram_bytes().and_then(|(_, avail)| avail)
+}
+
+/// Reads `(MemTotal, Option<MemAvailable>)` in bytes in a single `/proc/meminfo` pass.
+#[must_use]
+pub fn meminfo_ram_bytes() -> Option<(u64, Option<u64>)> {
     #[cfg(target_os = "linux")]
     {
-        parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)
+        parse_meminfo_pair(&std::fs::read_to_string("/proc/meminfo").ok()?)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -110,12 +123,29 @@ pub fn total_ram_bytes() -> Option<u64> {
     }
 }
 
-/// Extracts `MemTotal` (reported in kiB) from `/proc/meminfo` text.
+/// Extracts `(MemTotal, Option<MemAvailable>)` (reported in kiB) from `/proc/meminfo` text.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn parse_meminfo(text: &str) -> Option<u64> {
-    let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
-    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
-    kib.checked_mul(1024)
+fn parse_meminfo_pair(text: &str) -> Option<(u64, Option<u64>)> {
+    let mut total = None;
+    let mut avail = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            total = kib.checked_mul(1024);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kib) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                avail = kib.checked_mul(1024);
+            }
+        }
+        if total.is_some() && avail.is_some() {
+            break;
+        }
+    }
+    total.map(|t| (t, avail))
 }
 
 /// Extracts the final path component, handling both `/` and Windows `\`
@@ -156,10 +186,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_mem_total() {
-        let t = "MemFree: 1 kB\nMemTotal:       16384 kB\n";
-        assert_eq!(parse_meminfo(t), Some(16384 * 1024));
-        assert_eq!(parse_meminfo("nothing"), None);
+    fn parses_mem_total_and_available() {
+        let t = "MemTotal:       16384 kB\nMemFree: 1024 kB\nMemAvailable:    6144 kB\n";
+        assert_eq!(
+            parse_meminfo_pair(t),
+            Some((16384 * 1024, Some(6144 * 1024)))
+        );
+        let no_avail = "MemFree: 1 kB\nMemTotal:       16384 kB\n";
+        assert_eq!(parse_meminfo_pair(no_avail), Some((16384 * 1024, None)));
+        assert_eq!(parse_meminfo_pair("nothing"), None);
     }
 
     #[test]

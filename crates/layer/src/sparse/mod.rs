@@ -11,7 +11,7 @@ pub mod resource;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -98,8 +98,15 @@ pub struct EngineState {
     pub mip_tail_bytes: HashMap<AllocId, u64>,
     /// Non-sparse images created with `VK_IMAGE_CREATE_ALIAS_BIT`.
     pub aliasing_images: HashSet<u64>,
-    /// Per-resource exact-sized driver backings for non-sparse resources bound to a `vmem`.
-    pub sub_backings: HashMap<(bool, u64), SubBacking>,
+    /// Monotonic sequence generating unique IDs for `SubBacking` records.
+    pub next_sub_backing_id: u64,
+    /// `sub_id -> SubBacking` for non-sparse sub-allocations bound to a `vmem`.
+    pub sub_backings: HashMap<u64, SubBacking>,
+    /// `(is_buffer, raw_handle) -> sub_id` reverse lookup for resource teardown.
+    pub owner_to_sub_backing: HashMap<(bool, u64), u64>,
+    /// Pinned mip-tail allocations deferred when a resource is destroyed after a
+    /// watchdog timeout (freed during `vkDestroyDevice` once idle).
+    pub deferred_mip_tails: Vec<vk::DeviceMemory>,
 }
 
 impl EngineState {
@@ -127,8 +134,10 @@ pub struct SparseEngine {
     pub fns: Option<SparseFns>,
     pub migrator: Migrator,
     pub watchdog: Watchdog,
+    tier: Arc<Tier>,
     budget_prober: Option<BudgetProber>,
     heap_sizes: Vec<u64>,
+    host_ram_pressured: AtomicBool,
     last_budget_poll: Mutex<Instant>,
     last_progress_log: Mutex<(Instant, u64)>,
     reclaimed_slabs: AtomicU64,
@@ -220,7 +229,7 @@ impl SparseEngine {
         gdpa: vk::PFN_vkGetDeviceProcAddr,
         caps: &SparseCaps,
         app_queues: AppQueueCounts,
-        tier: &Tier,
+        tier: Arc<Tier>,
         budget_prober: Option<BudgetProber>,
     ) -> Option<Arc<Self>> {
         let tl = TimelineFns::resolve(gdpa, device).or_else(|| {
@@ -329,7 +338,10 @@ impl SparseEngine {
             image_to_alloc: HashMap::new(),
             mip_tail_bytes: HashMap::new(),
             aliasing_images: HashSet::new(),
+            next_sub_backing_id: 1,
             sub_backings: HashMap::new(),
+            owner_to_sub_backing: HashMap::new(),
+            deferred_mip_tails: Vec::new(),
         };
         init_state.recompute_limits();
 
@@ -347,8 +359,10 @@ impl SparseEngine {
             fns,
             migrator,
             watchdog: Watchdog::new(cfg.watchdog_ms),
+            tier,
             budget_prober,
             heap_sizes,
+            host_ram_pressured: AtomicBool::new(false),
             last_budget_poll: Mutex::new(Instant::now()),
             last_progress_log: Mutex::new((Instant::now(), 0)),
             reclaimed_slabs: AtomicU64::new(0),
@@ -409,6 +423,15 @@ impl SparseEngine {
             .lock()
             .queue_families
             .insert(vk::Handle::as_raw(queue), family);
+    }
+
+    /// Whether `queue` shares a raw Vulkan handle with the migrator's private queues.
+    #[must_use]
+    pub fn shares_migrator_queue(&self, queue: vk::Queue) -> bool {
+        let q = vk::Handle::as_raw(queue);
+        q != 0
+            && (q == vk::Handle::as_raw(self.migrator.transfer_queue)
+                || q == vk::Handle::as_raw(self.migrator.sparse_queue))
     }
 
     /// Marks an image created with `VK_IMAGE_CREATE_ALIAS_BIT` so binding it to
@@ -602,20 +625,29 @@ impl SparseEngine {
             && self.image_sparse_format_supported(fns, info).is_some()
     }
 
-    /// Returns `None` if `memory` is not a virtual handle; otherwise `Some(real_backing)`.
+    /// Returns `None` if `memory` is not a virtual handle; otherwise `Some(real_backing)`
+    /// (including a sole offset-0 `SubBacking` for capture-address queries).
     #[must_use]
     pub fn real_backing_of(&self, memory: vk::DeviceMemory) -> Option<Option<vk::DeviceMemory>> {
         let raw = vk::Handle::as_raw(memory);
         if !resource::is_vmem(raw) {
             return None;
         }
-        Some(
-            self.state
-                .lock()
-                .vmems
-                .get(&raw)
-                .and_then(|vm| vm.real_backing.map(|(m, _)| m)),
-        )
+        let st = self.state.lock();
+        let Some(vm) = st.vmems.get(&raw) else {
+            return Some(None);
+        };
+        if let Some((m, _)) = vm.real_backing {
+            return Some(Some(m));
+        }
+        if vm.sub_backing_ids.len() == 1 {
+            if let Some(sb) = st.sub_backings.get(&vm.sub_backing_ids[0]) {
+                if sb.vmem_offset == 0 {
+                    return Some(Some(sb.memory));
+                }
+            }
+        }
+        Some(None)
     }
 
     /// Returns `None` if `memory` is not a virtual handle; otherwise all driver
@@ -632,8 +664,8 @@ impl SparseEngine {
             if let Some((real, _)) = vm.real_backing {
                 out.push(real);
             }
-            for key in &vm.sub_backings {
-                if let Some(sb) = st.sub_backings.get(key) {
+            for id in &vm.sub_backing_ids {
+                if let Some(sb) = st.sub_backings.get(id) {
                     out.push(sb.memory);
                 }
             }
@@ -785,9 +817,10 @@ impl SparseEngine {
                 size: info.allocation_size,
                 memory_type_index: info.memory_type_index,
                 alloc_flags,
+                force_real_backing: false,
                 real_backing: None,
                 bound_allocs: Vec::new(),
-                sub_backings: Vec::new(),
+                sub_backing_ids: Vec::new(),
             },
         );
         // SAFETY: `out` is a valid writable output pointer.
@@ -1482,6 +1515,147 @@ impl SparseEngine {
         Err(r)
     }
 
+    /// Pre-scans a batched `vkBindBufferMemory2` or `vkBindImageMemory2` call for
+    /// overlapping non-sparse `vmem` byte intervals (or aliasing images) so the
+    /// parent `VirtualMem` switches to `force_real_backing` before the first
+    /// resource in the batch is materialized.
+    pub fn precheck_batch_aliasing(&self, vmem_ranges: &[(u64, u64, u64, bool)]) {
+        if vmem_ranges.is_empty() {
+            return;
+        }
+        let mut by_vmem: HashMap<u64, (bool, Vec<(u64, u64)>)> = HashMap::new();
+        for &(vmem_raw, off, sz, explicit_alias) in vmem_ranges {
+            if !resource::is_vmem(vmem_raw) {
+                continue;
+            }
+            let entry = by_vmem
+                .entry(vmem_raw)
+                .or_insert_with(|| (false, Vec::new()));
+            entry.0 |= explicit_alias;
+            entry.1.push((off, sz));
+        }
+        if by_vmem.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock();
+        for (vmem_raw, (explicit_alias, mut ranges)) in by_vmem {
+            let existing_ranges: Vec<(u64, u64)> = st
+                .vmems
+                .get(&vmem_raw)
+                .map(|vm| {
+                    vm.sub_backing_ids
+                        .iter()
+                        .filter_map(|id| {
+                            st.sub_backings.get(id).map(|sb| (sb.vmem_offset, sb.size))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ranges.extend(existing_ranges);
+            if explicit_alias || resource::has_overlapping_ranges(&ranges) {
+                if let Some(vm) = st.vmems.get_mut(&vmem_raw) {
+                    vm.force_real_backing = true;
+                }
+            }
+        }
+    }
+
+    /// Ensures a virtual `VkDeviceMemory` passed to an application's own
+    /// `vkQueueBindSparse` call has a full-size driver `real_backing` compatible
+    /// with `req_type_bits`, returning the real `VkDeviceMemory` handle.
+    pub fn materialize_for_external_sparse(
+        &self,
+        device: vk::Device,
+        fp: &ash::DeviceFnV1_0,
+        tier: &Tier,
+        memory: vk::DeviceMemory,
+        req_type_bits: u32,
+    ) -> Result<vk::DeviceMemory, vk::Result> {
+        let mem_raw = vk::Handle::as_raw(memory);
+        if !resource::is_vmem(mem_raw) {
+            return Ok(memory);
+        }
+        let (vm_size, mem_type, alloc_flags, vram_used_bytes, vram_cap_bytes) = {
+            let mut st = self.state.lock();
+            let vram_used = st
+                .pinned_vram_bytes
+                .saturating_add(st.tiering.stats().vram_used.saturating_mul(PAGE_SIZE));
+            let vram_cap = st.vram_limit_pages.saturating_mul(PAGE_SIZE);
+            let vm = st
+                .vmems
+                .get_mut(&mem_raw)
+                .ok_or(vk::Result::ERROR_UNKNOWN)?;
+            vm.force_real_backing = true;
+            if let Some((real, actual_type)) = vm.real_backing {
+                if req_type_bits == 0 || (req_type_bits & (1u32 << actual_type)) != 0 {
+                    return Ok(real);
+                }
+            }
+            (
+                vm.size.max(1),
+                vm.memory_type_index,
+                vm.alloc_flags,
+                vram_used,
+                vram_cap,
+            )
+        };
+        let eff_bits = if req_type_bits == 0 {
+            u32::MAX
+        } else {
+            req_type_bits
+        };
+        let vram_critical = alloc_flags.contains(vk::MemoryAllocateFlags::DEVICE_ADDRESS)
+            || (eff_bits & (1u32 << tier.fallback_type())) == 0;
+        if vram_critical {
+            self.evict_for_vram_need(vm_size);
+        }
+        let prefer_host = vram_used_bytes.saturating_add(vm_size) > vram_cap_bytes;
+        let (real, actual_type, in_vram) = Self::alloc_driver_backing(
+            device,
+            fp,
+            tier,
+            vm_size,
+            eff_bits,
+            mem_type,
+            alloc_flags,
+            prefer_host,
+        )?;
+        let mut duplicate = None;
+        let winning = {
+            let mut st = self.state.lock();
+            if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+                if let Some((existing, existing_type)) = vm.real_backing {
+                    if (eff_bits & (1u32 << existing_type)) != 0 {
+                        duplicate = Some(real);
+                        existing
+                    } else {
+                        real
+                    }
+                } else {
+                    vm.real_backing = Some((real, actual_type));
+                    if in_vram {
+                        st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(vm_size);
+                        st.recompute_limits();
+                    }
+                    real
+                }
+            } else {
+                duplicate = Some(real);
+                real
+            }
+        };
+        if let Some(dup) = duplicate {
+            let raw_dup = vk::Handle::as_raw(dup);
+            tier.release_handle(raw_dup);
+            // SAFETY: `dup` was never exposed to the application.
+            unsafe {
+                (fp.free_memory)(device, dup, std::ptr::null());
+                tier.post_free_driver_memory(raw_dup);
+            }
+        }
+        Ok(winning)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn materialize_non_sparse(
         &self,
@@ -1495,16 +1669,84 @@ impl SparseEngine {
         req: vk::MemoryRequirements,
         is_aliasing: bool,
     ) -> Result<(vk::DeviceMemory, vk::DeviceSize), vk::Result> {
-        let (vm_size, mem_type, alloc_flags) = {
-            let st = self.state.lock();
-            let vm = st.vmems.get(&mem_raw).ok_or(vk::Result::ERROR_UNKNOWN)?;
-            if let Some((real, actual_type)) = vm.real_backing {
-                let type_ok = (req.memory_type_bits & (1u32 << actual_type)) != 0;
-                if type_ok && offset.saturating_add(req.size) <= vm.size {
+        let sub_size = req.size.max(1);
+        let (vm_size, mem_type, alloc_flags, use_real_backing) = {
+            let mut st = self.state.lock();
+            let (vm_size, mem_type, alloc_flags, force_real, real_backing, sub_ids, no_sparse) = {
+                let vm = st.vmems.get(&mem_raw).ok_or(vk::Result::ERROR_UNKNOWN)?;
+                (
+                    vm.size,
+                    vm.memory_type_index,
+                    vm.alloc_flags,
+                    vm.force_real_backing,
+                    vm.real_backing,
+                    vm.sub_backing_ids.clone(),
+                    vm.bound_allocs.is_empty(),
+                )
+            };
+            if let Some((real, actual_type)) = real_backing {
+                let type_ok =
+                    actual_type < 32 && (req.memory_type_bits & (1u32 << actual_type)) != 0;
+                if type_ok && offset.saturating_add(req.size) <= vm_size {
                     return Ok((real, offset));
                 }
             }
-            (vm.size, vm.memory_type_index, vm.alloc_flags)
+
+            // Check whether `[offset, offset + req.size)` lies completely inside an
+            // existing compatible `SubBacking` on this `vmem` (handles sequential
+            // D3D12 `CreatePlacedResource` buffer/image aliasing where a larger or
+            // equal-sized container resource was bound first).
+            let mut contained_match = None;
+            let mut overlaps_existing = false;
+            for &sub_id in &sub_ids {
+                let Some(sb) = st.sub_backings.get(&sub_id) else {
+                    continue;
+                };
+                if resource::range_contains(sb.vmem_offset, sb.size, offset, req.size) {
+                    let rel_off = offset - sb.vmem_offset;
+                    let align_ok = req.alignment <= 1 || rel_off % req.alignment == 0;
+                    let type_ok = sb.memory_type_index < 32
+                        && (req.memory_type_bits & (1u32 << sb.memory_type_index)) != 0;
+                    if align_ok && type_ok {
+                        contained_match = Some((sub_id, sb.memory, rel_off));
+                        break;
+                    }
+                }
+                if resource::ranges_overlap(sb.vmem_offset, sb.size, offset, req.size) {
+                    overlaps_existing = true;
+                }
+            }
+            if let Some((sub_id, shared_mem, rel_off)) = contained_match {
+                let key = (is_buffer, raw_res);
+                if let Some(prev_id) = st.owner_to_sub_backing.insert(key, sub_id) {
+                    if prev_id != sub_id {
+                        if let Some(prev_sb) = st.sub_backings.get_mut(&prev_id) {
+                            prev_sb.owners.retain(|&k| k != key);
+                        }
+                    }
+                }
+                if let Some(sb) = st.sub_backings.get_mut(&sub_id) {
+                    if !sb.owners.contains(&key) {
+                        sb.owners.push(key);
+                    }
+                }
+                return Ok((shared_mem, rel_off));
+            }
+
+            // Full-coverage single-resource binds (e.g. VKD3D-Proton `ID3D12Heap`
+            // full-heap buffers or dedicated `vmem`s) populate `real_backing`
+            // directly at zero extra memory cost so subsequent placed buffers/images
+            // at arbitrary offsets share the exact same backing.
+            let covers_entire_vmem =
+                offset == 0 && req.size >= vm_size && no_sparse && sub_ids.is_empty();
+            if is_aliasing || overlaps_existing {
+                if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+                    vm.force_real_backing = true;
+                }
+            }
+            let use_real = is_aliasing || force_real || overlaps_existing || covers_entire_vmem;
+            let full_bytes = vm_size.max(offset.saturating_add(sub_size));
+            (full_bytes, mem_type, alloc_flags, use_real)
         };
 
         // For VRAM-critical non-sparse resources (optimal images/attachments and
@@ -1513,11 +1755,7 @@ impl SparseEngine {
         let vram_critical = !is_buffer
             || alloc_flags.contains(vk::MemoryAllocateFlags::DEVICE_ADDRESS)
             || (req.memory_type_bits & (1u32 << tier.fallback_type())) == 0;
-        let target_bytes = if is_aliasing {
-            vm_size
-        } else {
-            req.size.max(1)
-        };
+        let target_bytes = if use_real_backing { vm_size } else { sub_size };
         if vram_critical {
             self.evict_for_vram_need(target_bytes);
         }
@@ -1531,7 +1769,7 @@ impl SparseEngine {
             (vram_used_bytes, vram_cap_bytes)
         };
 
-        if is_aliasing {
+        if use_real_backing {
             let prefer_host = vram_used_bytes.saturating_add(vm_size) > vram_cap_bytes;
             let (real, actual_type, in_vram) = Self::alloc_driver_backing(
                 device,
@@ -1547,22 +1785,35 @@ impl SparseEngine {
             let mut use_sub = false;
             let winning = {
                 let mut st = self.state.lock();
-                if let Some(vm) = st.vmems.get_mut(&mem_raw) {
-                    if let Some((existing, existing_type)) = vm.real_backing {
-                        if (req.memory_type_bits & (1u32 << existing_type)) != 0 {
+                let has_vm = st.vmems.contains_key(&mem_raw);
+                if has_vm {
+                    let existing_opt = st.vmems.get(&mem_raw).and_then(|vm| vm.real_backing);
+                    if let Some((existing, existing_type)) = existing_opt {
+                        if existing_type < 32
+                            && (req.memory_type_bits & (1u32 << existing_type)) != 0
+                        {
                             duplicate = Some(real);
                             existing
                         } else {
                             // Existing backing has an incompatible memory type; keep ours as a SubBacking.
                             use_sub = true;
-                            vm.sub_backings.push((is_buffer, raw_res));
+                            let sub_id = st.next_sub_backing_id;
+                            st.next_sub_backing_id = st.next_sub_backing_id.saturating_add(1);
+                            let key = (is_buffer, raw_res);
+                            if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+                                vm.sub_backing_ids.push(sub_id);
+                            }
+                            st.owner_to_sub_backing.insert(key, sub_id);
                             st.sub_backings.insert(
-                                (is_buffer, raw_res),
+                                sub_id,
                                 SubBacking {
                                     memory: real,
+                                    memory_type_index: actual_type,
+                                    vmem_offset: 0,
                                     size: vm_size,
                                     in_vram,
                                     vmem_handle: mem_raw,
+                                    owners: vec![key],
                                 },
                             );
                             if in_vram {
@@ -1572,7 +1823,10 @@ impl SparseEngine {
                             real
                         }
                     } else {
-                        vm.real_backing = Some((real, actual_type));
+                        if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+                            vm.real_backing = Some((real, actual_type));
+                            vm.size = vm.size.max(vm_size);
+                        }
                         if in_vram {
                             st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(vm_size);
                             st.recompute_limits();
@@ -1599,9 +1853,8 @@ impl SparseEngine {
         // Non-aliasing non-sparse resource sharing a sub-allocator `vmem`: allocate
         // an exact-sized `SubBacking` bound at offset 0 so sparse textures in the
         // same `vmem` chunk are never double-allocated.
-        let sub_size = req.size.max(1);
         let prefer_host = vram_used_bytes.saturating_add(sub_size) > vram_cap_bytes;
-        let (real, _actual_type, in_vram) = Self::alloc_driver_backing(
+        let (real, actual_type, in_vram) = Self::alloc_driver_backing(
             device,
             fp,
             tier,
@@ -1611,44 +1864,75 @@ impl SparseEngine {
             alloc_flags,
             prefer_host,
         )?;
-        let replaced = {
+        let (orphan, prev_freed) = {
             let mut st = self.state.lock();
-            if let Some(vm) = st.vmems.get_mut(&mem_raw) {
-                vm.sub_backings.push((is_buffer, raw_res));
-                let prev = st.sub_backings.insert(
-                    (is_buffer, raw_res),
+            if st.vmems.contains_key(&mem_raw) {
+                let sub_id = st.next_sub_backing_id;
+                st.next_sub_backing_id = st.next_sub_backing_id.saturating_add(1);
+                let key = (is_buffer, raw_res);
+                let mut prev_to_free = None;
+                if let Some(old_id) = st.owner_to_sub_backing.insert(key, sub_id) {
+                    let empty = if let Some(old_sb) = st.sub_backings.get_mut(&old_id) {
+                        old_sb.owners.retain(|&k| k != key);
+                        old_sb.owners.is_empty()
+                    } else {
+                        false
+                    };
+                    if empty {
+                        if let Some(old_sb) = st.sub_backings.remove(&old_id) {
+                            if let Some(old_vm) = st.vmems.get_mut(&old_sb.vmem_handle) {
+                                old_vm.sub_backing_ids.retain(|&id| id != old_id);
+                            }
+                            if old_sb.in_vram {
+                                st.pinned_vram_bytes =
+                                    st.pinned_vram_bytes.saturating_sub(old_sb.size);
+                            }
+                            prev_to_free = Some(old_sb.memory);
+                        }
+                    }
+                }
+                if let Some(vm) = st.vmems.get_mut(&mem_raw) {
+                    vm.sub_backing_ids.push(sub_id);
+                }
+                st.sub_backings.insert(
+                    sub_id,
                     SubBacking {
                         memory: real,
+                        memory_type_index: actual_type,
+                        vmem_offset: offset,
                         size: sub_size,
                         in_vram,
                         vmem_handle: mem_raw,
+                        owners: vec![key],
                     },
                 );
                 if in_vram {
                     st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(sub_size);
                 }
-                if let Some(p) = prev {
-                    if p.in_vram {
-                        st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_sub(p.size);
-                    }
-                }
                 st.recompute_limits();
-                prev.map(|p| p.memory)
+                (None, prev_to_free)
             } else {
-                Some(real)
+                (Some(real), None)
             }
         };
-        if let Some(old) = replaced {
+        if let Some(old) = prev_freed {
             let raw_old = vk::Handle::as_raw(old);
             tier.release_handle(raw_old);
-            // SAFETY: unreferenced backing handle.
+            // SAFETY: unreferenced previous sub-backing handle.
             unsafe {
                 (fp.free_memory)(device, old, std::ptr::null());
                 tier.post_free_driver_memory(raw_old);
             }
-            if old == real {
-                return Err(vk::Result::ERROR_UNKNOWN);
+        }
+        if let Some(orph) = orphan {
+            let raw_orph = vk::Handle::as_raw(orph);
+            tier.release_handle(raw_orph);
+            // SAFETY: `vmem` was concurrently freed; `orph` was never exposed.
+            unsafe {
+                (fp.free_memory)(device, orph, std::ptr::null());
+                tier.post_free_driver_memory(raw_orph);
             }
+            return Err(vk::Result::ERROR_UNKNOWN);
         }
         Ok((real, 0))
     }
@@ -1714,22 +1998,21 @@ impl SparseEngine {
             (wait_mig, tail)
         };
         if wait_mig > 0 && !self.watchdog.is_device_lost() {
-            let wr = self.migrator.wait_counter(
-                self.migrator.mig_timeline,
-                wait_mig,
-                self.watchdog.timeout_ns(),
-            );
-            let cur = self.migrator.query_counter(self.migrator.mig_timeline);
-            let _ = self.watchdog.check_wait_result(wr, wait_mig, cur);
+            let _ = self.migrator.wait_mig_guarded(wait_mig, &self.watchdog);
         }
         if let Some(mem) = mip_tail {
-            unsafe {
-                (self.migrator.fp.free_memory)(self.migrator.device, mem, std::ptr::null());
+            if self.watchdog.is_tripped() {
+                self.state.lock().deferred_mip_tails.push(mem);
+            } else {
+                unsafe {
+                    (self.migrator.fp.free_memory)(self.migrator.device, mem, std::ptr::null());
+                }
             }
         }
     }
 
-    /// Frees any per-resource `SubBacking` after the driver destroys `raw`.
+    /// Releases a destroyed resource's reference to any `SubBacking`, freeing
+    /// the underlying driver memory once its last owner is destroyed.
     pub fn free_sub_backing(
         &self,
         device: vk::Device,
@@ -1743,22 +2026,36 @@ impl SparseEngine {
             if !is_buffer {
                 st.aliasing_images.remove(&raw);
             }
-            let sb = st.sub_backings.remove(&(is_buffer, raw));
-            if let Some(sb) = sb {
-                if let Some(vm) = st.vmems.get_mut(&sb.vmem_handle) {
-                    vm.sub_backings.retain(|&k| k != (is_buffer, raw));
+            let key = (is_buffer, raw);
+            let Some(sub_id) = st.owner_to_sub_backing.remove(&key) else {
+                return;
+            };
+            let empty = if let Some(sb) = st.sub_backings.get_mut(&sub_id) {
+                sb.owners.retain(|&k| k != key);
+                sb.owners.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                let sb = st.sub_backings.remove(&sub_id);
+                if let Some(ref sb) = sb {
+                    if let Some(vm) = st.vmems.get_mut(&sb.vmem_handle) {
+                        vm.sub_backing_ids.retain(|&id| id != sub_id);
+                    }
+                    if sb.in_vram {
+                        st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_sub(sb.size);
+                        st.recompute_limits();
+                    }
                 }
-                if sb.in_vram {
-                    st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_sub(sb.size);
-                    st.recompute_limits();
-                }
+                sb
+            } else {
+                None
             }
-            sb
         };
         if let Some(sb) = removed {
             let raw_sb = vk::Handle::as_raw(sb.memory);
             tier.release_handle(raw_sb);
-            // SAFETY: resource was just destroyed by the driver.
+            // SAFETY: last resource owning this `SubBacking` was just destroyed by the driver.
             unsafe {
                 (fp.free_memory)(device, sb.memory, std::ptr::null());
                 tier.post_free_driver_memory(raw_sb);
@@ -1784,10 +2081,13 @@ impl SparseEngine {
             let Some(vm) = st.vmems.remove(&raw) else {
                 return true;
             };
-            let mut subs = Vec::with_capacity(vm.sub_backings.len());
+            let mut subs = Vec::with_capacity(vm.sub_backing_ids.len());
             let mut freed_vram = 0u64;
-            for key in vm.sub_backings {
-                if let Some(sb) = st.sub_backings.remove(&key) {
+            for sub_id in vm.sub_backing_ids {
+                if let Some(sb) = st.sub_backings.remove(&sub_id) {
+                    for owner in sb.owners {
+                        st.owner_to_sub_backing.remove(&owner);
+                    }
                     if sb.in_vram {
                         freed_vram = freed_vram.saturating_add(sb.size);
                     }
@@ -1993,13 +2293,7 @@ impl SparseEngine {
                     // finish the migration wait on CPU to avoid mutating caller `pNext` chains.
                     // Safe under `submit_gate`: `needed_mig` and every `app_timeline` serial it
                     // depends on were already submitted to the GPU.
-                    let wr = self.migrator.wait_counter(
-                        self.migrator.mig_timeline,
-                        needed_mig,
-                        self.watchdog.timeout_ns(),
-                    );
-                    let after = self.migrator.query_counter(self.migrator.mig_timeline);
-                    let _ = self.watchdog.check_wait_result(wr, needed_mig, after);
+                    let _ = self.migrator.wait_mig_guarded(needed_mig, &self.watchdog);
                     need_gpu_wait = false;
                 }
             }
@@ -2409,12 +2703,18 @@ impl SparseEngine {
                 }
             }
 
-            // Reclaim excess empty host slabs (keep 2 slabs hysteresis).
+            // Reclaim excess empty host slabs (keep 2 slabs hysteresis in normal
+            // operation; drop hysteresis to 0 when system RAM is under pressure).
+            let host_hysteresis = if self.host_ram_pressured.load(Ordering::Relaxed) {
+                0
+            } else {
+                2
+            };
             let host_slab_bytes = st.arena.host_slab_size();
             let host_used_bytes = stats.host_used.saturating_mul(PAGE_SIZE);
             let target_host_slabs = usize::try_from(host_used_bytes.div_ceil(host_slab_bytes))
                 .unwrap_or(0)
-                .saturating_add(2);
+                .saturating_add(host_hysteresis);
             let host_slab_cap = (target_host_slabs as u64).saturating_mul(host_slab_bytes);
             if st.arena.host_allocated_bytes() > host_slab_cap {
                 let EngineState {
@@ -2530,9 +2830,6 @@ impl SparseEngine {
     }
 
     fn maybe_refresh_budget(&self) {
-        let Some(prober) = &self.budget_prober else {
-            return;
-        };
         {
             let mut last = self.last_budget_poll.lock();
             if last.elapsed() < Duration::from_millis(500) {
@@ -2540,26 +2837,60 @@ impl SparseEngine {
             }
             *last = Instant::now();
         }
-        let samples = prober.sample();
+        let vram_samples = self.budget_prober.as_ref().map(BudgetProber::sample);
+        let avail_ram = crate::platform::available_ram_bytes();
+        let total_ram = self.tier.total_ram_bytes();
+        let pressured = crate::tier::is_host_ram_pressured(total_ram, avail_ram);
+        self.host_ram_pressured.store(pressured, Ordering::Relaxed);
+
         let cfg = crate::config::get();
+        let (_, tier_host_used, _) = self.tier.usage();
         let mut st = self.state.lock();
-        let our_vram = st
-            .arena
-            .vram_allocated_bytes()
-            .saturating_add(st.pinned_vram_bytes);
-        let Some(new_total_bytes) =
-            crate::tier::sum_vram_limit_bytes(cfg, &self.heap_sizes, &samples, our_vram)
-        else {
-            return;
-        };
-        let new_pages = (new_total_bytes / PAGE_SIZE).max(1);
-        if st.vram_limit_pages.abs_diff(new_pages) >= 64 {
-            log::debug!(
-                "dynamic VRAM pool limit: {} -> {} MiB",
-                (st.vram_limit_pages * PAGE_SIZE) >> 20,
-                (new_pages * PAGE_SIZE) >> 20
-            );
-            st.vram_limit_pages = new_pages;
+        let mut changed = false;
+
+        if let Some(samples) = &vram_samples {
+            let our_vram = st
+                .arena
+                .vram_allocated_bytes()
+                .saturating_add(st.pinned_vram_bytes);
+            if let Some(new_total_bytes) =
+                crate::tier::sum_vram_limit_bytes(cfg, &self.heap_sizes, samples, our_vram)
+            {
+                let new_pages = (new_total_bytes / PAGE_SIZE).max(1);
+                if st.vram_limit_pages.abs_diff(new_pages) >= 64 {
+                    log::debug!(
+                        "dynamic VRAM pool limit: {} -> {} MiB",
+                        (st.vram_limit_pages * PAGE_SIZE) >> 20,
+                        (new_pages * PAGE_SIZE) >> 20
+                    );
+                    st.vram_limit_pages = new_pages;
+                    changed = true;
+                }
+            }
+        }
+
+        if avail_ram.is_some() {
+            let sparse_host_bytes = st.arena.host_allocated_bytes();
+            let our_host = tier_host_used.saturating_add(sparse_host_bytes);
+            let total_host_cap =
+                crate::tier::compute_host_limit_bytes(cfg, total_ram, avail_ram, our_host);
+            let _ = self
+                .tier
+                .refresh_host_budget(cfg, avail_ram, sparse_host_bytes);
+            let sparse_host_cap = total_host_cap.saturating_sub(tier_host_used);
+            let new_host_pages = (sparse_host_cap / PAGE_SIZE).max(1);
+            if st.host_limit_pages.abs_diff(new_host_pages) >= 64 {
+                log::debug!(
+                    "dynamic host RAM pool limit: {} -> {} MiB (pressured={pressured})",
+                    (st.host_limit_pages * PAGE_SIZE) >> 20,
+                    (new_host_pages * PAGE_SIZE) >> 20,
+                );
+                st.host_limit_pages = new_host_pages;
+                changed = true;
+            }
+        }
+
+        if changed {
             st.recompute_limits();
         }
     }
@@ -2599,6 +2930,13 @@ impl SparseEngine {
             stats.host_limit,
         );
         unsafe {
+            if !self.watchdog.is_device_lost() {
+                for tail in st.deferred_mip_tails.drain(..) {
+                    (self.migrator.fp.free_memory)(self.migrator.device, tail, std::ptr::null());
+                }
+            } else {
+                st.deferred_mip_tails.clear();
+            }
             st.arena.destroy(self.migrator.device, &self.migrator.fp);
             self.migrator.destroy();
         }

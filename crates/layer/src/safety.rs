@@ -81,12 +81,33 @@ impl AppFilter {
     }
 }
 
+/// Number of consecutive `VKPAGER_WATCHDOG_MS` timeout windows with zero GPU
+/// timeline progress required before tripping the watchdog circuit breaker.
+pub const STALL_WINDOWS_TO_TRIP: u64 = 3;
+/// Hard ceiling on wait extensions for a single target serial even when GPU
+/// timeline counters continue advancing slowly during level loads.
+pub const MAX_WAIT_EXTENSIONS: u32 = 15;
+
+/// Outcome of evaluating one `vkWaitSemaphores` window through [`Watchdog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WaitOutcome {
+    /// Target `mig_timeline` value has been reached on the GPU.
+    Ready,
+    /// Wait timed out while heavy GPU work (shader compilation / level load) is
+    /// still draining; caller should wait another window instead of tripping.
+    Retry,
+    /// Fatal `VK_ERROR_DEVICE_LOST` or sustained GPU hang with zero timeline
+    /// progress across [`STALL_WINDOWS_TO_TRIP`] windows; circuit breaker tripped.
+    Tripped(vk::Result),
+}
+
 /// Circuit breaker that disables further sparse migrations when a timeline wait
-/// times out or the GPU reports `VK_ERROR_DEVICE_LOST`.
+/// hangs persistently with zero GPU progress or reports `VK_ERROR_DEVICE_LOST`.
 pub struct Watchdog {
     tripped: AtomicBool,
     device_lost: AtomicBool,
     trips: AtomicU64,
+    consecutive_stalls: AtomicU64,
     timeout_ns: u64,
 }
 
@@ -98,6 +119,7 @@ impl Watchdog {
             tripped: AtomicBool::new(false),
             device_lost: AtomicBool::new(false),
             trips: AtomicU64::new(0),
+            consecutive_stalls: AtomicU64::new(0),
             timeout_ns: timeout_ms.max(10).saturating_mul(1_000_000),
         }
     }
@@ -108,21 +130,79 @@ impl Watchdog {
         self.timeout_ns
     }
 
-    /// Checks a `vkWaitSemaphores` result. Returns `true` if healthy.
-    pub fn check_wait_result(&self, res: vk::Result, target_mig: u64, cur_mig: u64) -> bool {
-        if res == vk::Result::SUCCESS {
-            return true;
-        }
-        if res == vk::Result::ERROR_DEVICE_LOST {
-            self.mark_device_lost("vkWaitSemaphores");
-            return false;
-        }
+    fn trip_on_failure(&self, res: vk::Result, target_mig: u64, cur_mig: u64) {
         if !self.tripped.swap(true, Ordering::Relaxed) {
             self.trips.fetch_add(1, Ordering::Relaxed);
             log::error!(
                 "migration watchdog tripped ({res:?}) waiting for mig_timeline={target_mig} (current={cur_mig}); disabling further sparse migrations"
             );
         }
+    }
+
+    /// Evaluates one bounded `vkWaitSemaphores` call against GPU timeline progress
+    /// `(app_serial, mig_serial)` so multi-second shader compilation or loading
+    /// dispatches do not falsely disable sparse paging.
+    pub fn evaluate_wait(
+        &self,
+        res: vk::Result,
+        target_mig: u64,
+        prev_counters: (u64, u64),
+        cur_counters: (u64, u64),
+        extension_idx: u32,
+    ) -> WaitOutcome {
+        let (prev_app, prev_mig) = prev_counters;
+        let (cur_app, cur_mig) = cur_counters;
+        if res == vk::Result::SUCCESS || cur_mig >= target_mig {
+            self.consecutive_stalls.store(0, Ordering::Relaxed);
+            return WaitOutcome::Ready;
+        }
+        if res == vk::Result::ERROR_DEVICE_LOST {
+            self.mark_device_lost("vkWaitSemaphores");
+            return WaitOutcome::Tripped(vk::Result::ERROR_DEVICE_LOST);
+        }
+        if res == vk::Result::TIMEOUT {
+            let progressed = cur_app > prev_app || cur_mig > prev_mig;
+            let stalls = if progressed {
+                self.consecutive_stalls.store(0, Ordering::Relaxed);
+                0
+            } else {
+                self.consecutive_stalls.fetch_add(1, Ordering::Relaxed) + 1
+            };
+            if stalls < STALL_WINDOWS_TO_TRIP && extension_idx < MAX_WAIT_EXTENSIONS {
+                if progressed {
+                    log::debug!(
+                        "heavy GPU submit draining while waiting for mig_timeline={target_mig} \
+                         (app {prev_app}->{cur_app}, mig {prev_mig}->{cur_mig}); extending wait"
+                    );
+                } else {
+                    log::warn!(
+                        "GPU busy with no timeline advance ({stalls}/{STALL_WINDOWS_TO_TRIP}) \
+                         waiting for mig_timeline={target_mig} (app={cur_app}, mig={cur_mig}); retrying"
+                    );
+                }
+                return WaitOutcome::Retry;
+            }
+        }
+        self.trip_on_failure(res, target_mig, cur_mig);
+        WaitOutcome::Tripped(if self.is_device_lost() {
+            vk::Result::ERROR_DEVICE_LOST
+        } else {
+            res
+        })
+    }
+
+    /// Checks a terminal `vkWaitSemaphores` result directly in unit tests.
+    #[cfg(test)]
+    pub fn check_wait_result(&self, res: vk::Result, target_mig: u64, cur_mig: u64) -> bool {
+        if res == vk::Result::SUCCESS || cur_mig >= target_mig {
+            self.consecutive_stalls.store(0, Ordering::Relaxed);
+            return true;
+        }
+        if res == vk::Result::ERROR_DEVICE_LOST {
+            self.mark_device_lost("vkWaitSemaphores");
+            return false;
+        }
+        self.trip_on_failure(res, target_mig, cur_mig);
         false
     }
 
@@ -214,5 +294,51 @@ mod tests {
         assert_eq!(w.trips(), 1);
         w.mark_device_lost("vkQueueSubmit");
         assert!(w.is_device_lost());
+    }
+
+    #[test]
+    fn watchdog_extends_on_progress_and_tolerates_transient_load_stalls() {
+        let w = Watchdog::new(100);
+        // Transient stall window 1/3 and 2/3 with zero progress retry instead of tripping.
+        assert_eq!(
+            w.evaluate_wait(vk::Result::TIMEOUT, 20, (10, 5), (10, 5), 0),
+            WaitOutcome::Retry
+        );
+        assert!(!w.is_tripped());
+        assert_eq!(
+            w.evaluate_wait(vk::Result::TIMEOUT, 20, (10, 5), (10, 5), 1),
+            WaitOutcome::Retry
+        );
+        assert!(!w.is_tripped());
+
+        // `app_timeline` advancing during a heavy loading screen resets the stall counter.
+        assert_eq!(
+            w.evaluate_wait(vk::Result::TIMEOUT, 20, (10, 5), (11, 5), 2),
+            WaitOutcome::Retry
+        );
+        assert!(!w.is_tripped());
+
+        // Completion clears state with 0 trips.
+        assert_eq!(
+            w.evaluate_wait(vk::Result::SUCCESS, 20, (11, 5), (12, 20), 3),
+            WaitOutcome::Ready
+        );
+        assert_eq!(w.trips(), 0);
+
+        // Three consecutive zero-progress timeouts trip the circuit breaker cleanly.
+        assert_eq!(
+            w.evaluate_wait(vk::Result::TIMEOUT, 30, (12, 20), (12, 20), 0),
+            WaitOutcome::Retry
+        );
+        assert_eq!(
+            w.evaluate_wait(vk::Result::TIMEOUT, 30, (12, 20), (12, 20), 1),
+            WaitOutcome::Retry
+        );
+        assert_eq!(
+            w.evaluate_wait(vk::Result::TIMEOUT, 30, (12, 20), (12, 20), 2),
+            WaitOutcome::Tripped(vk::Result::TIMEOUT)
+        );
+        assert!(w.is_tripped());
+        assert_eq!(w.trips(), 1);
     }
 }

@@ -172,11 +172,19 @@ const BUFFER_USAGE_TRANSFER_SRC: u32 = 0x1;
 const BUFFER_USAGE_SHADER_BINDING_TABLE_KHR: u32 = 0x0400;
 const BUFFER_USAGE_SHADER_DEVICE_ADDRESS: u32 = 0x2_0000;
 const BUFFER_USAGE_ACCEL_BUILD_INPUT_KHR: u32 = 0x8_0000;
-const BUFFER_USAGE_ACCEL_STORAGE_KHR: u32 = 0x20_0000;
+const BUFFER_USAGE_ACCEL_STORAGE_KHR: u32 = 0x10_0000;
+const BUFFER_USAGE_SAMPLER_DESC_BUF_EXT: u32 = 0x20_0000;
+const BUFFER_USAGE_RESOURCE_DESC_BUF_EXT: u32 = 0x40_0000;
+const BUFFER_USAGE_PUSH_DESC_BUF_EXT: u32 = 0x0400_0000;
+const BUFFER_USAGE_DESCRIPTOR_HEAP_EXT: u32 = 0x1000_0000;
 const BUFFER_USAGE_PINNED_MASK: u32 = BUFFER_USAGE_SHADER_DEVICE_ADDRESS
     | BUFFER_USAGE_SHADER_BINDING_TABLE_KHR
     | BUFFER_USAGE_ACCEL_BUILD_INPUT_KHR
-    | BUFFER_USAGE_ACCEL_STORAGE_KHR;
+    | BUFFER_USAGE_ACCEL_STORAGE_KHR
+    | BUFFER_USAGE_SAMPLER_DESC_BUF_EXT
+    | BUFFER_USAGE_RESOURCE_DESC_BUF_EXT
+    | BUFFER_USAGE_PUSH_DESC_BUF_EXT
+    | BUFFER_USAGE_DESCRIPTOR_HEAP_EXT;
 const IMAGE_USAGE_ATTACHMENT_MASK: u32 = 0x10 | 0x20 | 0x40 | 0x80;
 const MAX_SECONDARY_DEPTH: usize = 4;
 
@@ -1094,5 +1102,14 @@ mod tests {
 
         t.destroy_accel_struct(900);
         assert!(t.accel_struct_buffer(900).is_none());
+
+        // Descriptor heap buffers (VK_BUFFER_USAGE_DESCRIPTOR_HEAP_BIT_EXT = 0x1000_0000) are pinned.
+        t.on_allocate(200, 65_536, false);
+        t.create_buffer(20, BUFFER_USAGE_DESCRIPTOR_HEAP_EXT, false);
+        t.bind_buffer(20, 200);
+        t.alloc_cmds(1, &[71]);
+        t.cmd_ref(71, Ref::Buffer(20));
+        let access2 = t.submit(&[71]);
+        assert_eq!(access2.memories[0].class, ResourceClass::Pinned);
     }
 }

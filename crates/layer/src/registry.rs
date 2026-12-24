@@ -48,7 +48,7 @@ pub struct NextFns {
 /// Per-device dispatch data.
 pub struct DeviceData {
     /// Tiering state; `None` means pure pass-through for this device.
-    pub tier: Option<crate::tier::Tier>,
+    pub tier: Option<std::sync::Arc<crate::tier::Tier>>,
     /// Sparse migration engine; present when `VKPAGER_MODE=sparse` and supported.
     pub sparse: Option<std::sync::Arc<crate::sparse::SparseEngine>>,
     /// In-game WSI swapchain overlay; present when `VKPAGER_HUD` is enabled.
