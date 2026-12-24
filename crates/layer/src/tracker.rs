@@ -59,6 +59,7 @@ struct MemInfo {
     last_serial: u64,
     uses: u64,
     announced: bool,
+    demoted: bool,
 }
 
 /// One subresource layout (and optional queue-family ownership) transition.
@@ -136,6 +137,9 @@ pub struct SubmitAccess {
     pub image_layouts: Vec<LayoutTransition>,
     /// True if any command buffer in this submit bound a descriptor buffer.
     pub uses_descriptor_buffer: bool,
+    /// Dynamic `VK_EXT_memory_priority` updates: `(raw_memory, is_hot)` where
+    /// `false` demotes a cold `Texture` heap to `0.0` and `true` restores `0.3`.
+    pub priority_updates: Vec<(u64, bool)>,
 }
 
 /// Point-in-time view of one memory object.
@@ -237,6 +241,7 @@ impl Tracker {
                 last_serial: 0,
                 uses: 0,
                 announced: false,
+                demoted: false,
             },
         );
     }
@@ -665,6 +670,7 @@ impl Tracker {
             );
         }
         let mut table = self.memories.lock();
+        let mut priority_updates = Vec::new();
         let mut memories: Vec<MemUse> = mems
             .into_iter()
             .filter_map(|h| {
@@ -673,6 +679,12 @@ impl Tracker {
                 m.uses += 1;
                 let first_seen = !m.announced;
                 m.announced = true;
+                if m.demoted {
+                    m.demoted = false;
+                    if m.class == Some(ResourceClass::Texture) {
+                        priority_updates.push((h, true));
+                    }
+                }
                 Some(MemUse {
                     handle: h,
                     size: m.size,
@@ -683,6 +695,17 @@ impl Tracker {
                 })
             })
             .collect();
+        if serial % 64 == 0 {
+            for (&h, m) in table.iter_mut() {
+                if m.class == Some(ResourceClass::Texture)
+                    && !m.demoted
+                    && serial.saturating_sub(m.last_serial) >= 120
+                {
+                    m.demoted = true;
+                    priority_updates.push((h, false));
+                }
+            }
+        }
         memories.sort_by_key(|m| m.handle);
         let mut buffers: Vec<u64> = buffers.into_iter().collect();
         buffers.sort_unstable();
@@ -695,6 +718,7 @@ impl Tracker {
             images,
             image_layouts,
             uses_descriptor_buffer,
+            priority_updates,
         }
     }
 
@@ -1165,5 +1189,34 @@ mod tests {
             Tracker::memory_priority_for_class(ResourceClass::Texture)
                 > Tracker::memory_priority_for_class(ResourceClass::Staging)
         );
+    }
+
+    #[test]
+    fn cold_texture_memory_demotes_and_repromotes_on_reuse() {
+        let t = Tracker::default();
+        t.on_allocate(100, 65_536, false);
+        t.create_image(1, ash::vk::ImageUsageFlags::SAMPLED.as_raw(), false);
+        t.bind_image(1, 100);
+        t.alloc_cmds(1, &[50]);
+        t.cmd_ref(50, Ref::Image(1));
+
+        // Touch on submit 1.
+        let a1 = t.submit(&[50]);
+        assert!(a1.priority_updates.is_empty());
+
+        // Advance 127 empty submits (serial 2..=128): at serial 128 (multiple of 64,
+        // 128 - 1 = 127 >= 120) the cold texture heap is demoted to 0.0.
+        let mut demoted = false;
+        for _ in 2..=128 {
+            let a = t.submit(&[]);
+            if a.priority_updates.contains(&(100, false)) {
+                demoted = true;
+            }
+        }
+        assert!(demoted, "cold texture memory should be demoted");
+
+        // Re-using the texture on the next submit restores its priority.
+        let reuse = t.submit(&[50]);
+        assert_eq!(reuse.priority_updates, vec![(100, true)]);
     }
 }

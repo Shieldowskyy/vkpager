@@ -2560,7 +2560,9 @@ impl SparseEngine {
                 .saturating_mul(u64::from(self.high_watermark_pct))
                 / 100;
             let budget = if stats.vram_used > high_pages {
-                REBALANCE_BUDGET
+                // Emergency over-budget drain: move up to 4x (64 MiB) per submit so
+                // VRAM stays below physical saturation during sudden RT/scene spikes.
+                REBALANCE_BUDGET * 4
             } else {
                 self.pacer
                     .lock()
@@ -2821,7 +2823,7 @@ impl SparseEngine {
     fn maybe_refresh_budget(&self) {
         {
             let mut last = self.last_budget_poll.lock();
-            if last.elapsed() < Duration::from_millis(500) {
+            if last.elapsed() < Duration::from_millis(100) {
                 return;
             }
             *last = Instant::now();

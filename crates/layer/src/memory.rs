@@ -1278,7 +1278,7 @@ requirements2_hook!(
 );
 
 macro_rules! device_requirements_hook {
-    ($name:ident, $field:ident, $info:ty, $will_be_sparse:ident) => {
+    ($name:ident, $field:ident, $info:ty, $will_be_sparse:ident, $patch_flags:expr) => {
         /// Hook for a `vkGetDevice*MemoryRequirements(KHR)` variant.
         ///
         /// # Safety
@@ -1292,14 +1292,20 @@ macro_rules! device_requirements_hook {
                 return;
             };
             let Some(next) = data.next.$field else { return };
-            // SAFETY: forwarding unchanged; `out` is valid after the call.
+            // SAFETY: forwarding unchanged or with matching sparse create flags so
+            // `size` and `alignment` match what `vkCreate*` + `vkGet*MemoryRequirements`
+            // will report (required by UE5's `FVulkanTransientResourceAllocator`).
             unsafe {
-                next(device, info, out);
                 let mut skip_observe = false;
                 if let Some(sparse) = &data.sparse {
                     if !info.is_null() && !(*info).p_create_info.is_null() {
                         let create_info = &*(*info).p_create_info;
                         if sparse.$will_be_sparse(create_info) {
+                            let mut patched_create = *create_info;
+                            patched_create.flags = $patch_flags(patched_create.flags);
+                            let mut patched_info = *info;
+                            patched_info.p_create_info = &patched_create;
+                            next(device, &patched_info, out);
                             crate::sparse::resource::clear_dedicated_requirements(out);
                             (*out).memory_requirements.alignment = (*out)
                                 .memory_requirements
@@ -1310,6 +1316,7 @@ macro_rules! device_requirements_hook {
                     }
                 }
                 if !skip_observe {
+                    next(device, info, out);
                     observe(&data, (*out).memory_requirements.memory_type_bits);
                 }
             }
@@ -1321,23 +1328,35 @@ device_requirements_hook!(
     get_device_buffer_memory_requirements,
     device_buffer_requirements,
     vk::DeviceBufferMemoryRequirements<'_>,
-    will_be_sparse_buffer
+    will_be_sparse_buffer,
+    |flags: vk::BufferCreateFlags| flags
+        | vk::BufferCreateFlags::SPARSE_BINDING
+        | vk::BufferCreateFlags::SPARSE_RESIDENCY
 );
 device_requirements_hook!(
     get_device_buffer_memory_requirements_khr,
     device_buffer_requirements_khr,
     vk::DeviceBufferMemoryRequirements<'_>,
-    will_be_sparse_buffer
+    will_be_sparse_buffer,
+    |flags: vk::BufferCreateFlags| flags
+        | vk::BufferCreateFlags::SPARSE_BINDING
+        | vk::BufferCreateFlags::SPARSE_RESIDENCY
 );
 device_requirements_hook!(
     get_device_image_memory_requirements,
     device_image_requirements,
     vk::DeviceImageMemoryRequirements<'_>,
-    will_be_sparse_image
+    will_be_sparse_image,
+    |flags: vk::ImageCreateFlags| (flags & !vk::ImageCreateFlags::ALIAS)
+        | vk::ImageCreateFlags::SPARSE_BINDING
+        | vk::ImageCreateFlags::SPARSE_RESIDENCY
 );
 device_requirements_hook!(
     get_device_image_memory_requirements_khr,
     device_image_requirements_khr,
     vk::DeviceImageMemoryRequirements<'_>,
-    will_be_sparse_image
+    will_be_sparse_image,
+    |flags: vk::ImageCreateFlags| (flags & !vk::ImageCreateFlags::ALIAS)
+        | vk::ImageCreateFlags::SPARSE_BINDING
+        | vk::ImageCreateFlags::SPARSE_RESIDENCY
 );

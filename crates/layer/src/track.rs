@@ -454,6 +454,28 @@ fn apply_memory_priority(
     }
 }
 
+/// Applies dynamic `VK_EXT_memory_priority` demotions/promotions for cold vs.
+/// re-used `Texture` heaps reported by [`Tracker::submit`].
+fn apply_submit_priority_updates(device: vk::Device, d: &DeviceData, updates: &[(u64, bool)]) {
+    if updates.is_empty() {
+        return;
+    }
+    let Some(set_prio) = d.next.set_device_memory_priority else {
+        return;
+    };
+    let hot_tex_prio =
+        crate::tracker::Tracker::memory_priority_for_class(vkpager_core::ResourceClass::Texture);
+    for &(raw, is_hot) in updates {
+        if raw == 0 || crate::sparse::resource::is_vmem(raw) {
+            continue;
+        }
+        let prio = if is_hot { hot_tex_prio } else { 0.0 };
+        // SAFETY: `device` and `raw` are valid real Vulkan handles and `set_prio`
+        // was resolved from the next layer on this device.
+        unsafe { set_prio(device, vk::DeviceMemory::from_raw(raw), prio) };
+    }
+}
+
 /// Hook for `vkBindBufferMemory` (handles sparse buffers and virtual handles).
 ///
 /// # Safety
@@ -1805,7 +1827,10 @@ pub unsafe extern "system" fn queue_submit(
         })
         .unwrap_or_else(|| unsafe { next(queue, n, submits, fence) });
         if res == OK {
-            guard((), || t.record_submit_trace(&access, d.tier.as_deref()));
+            guard((), || {
+                apply_submit_priority_updates(sparse.migrator.device, &d, &access.priority_updates);
+                t.record_submit_trace(&access, d.tier.as_deref());
+            });
         }
         t.add_time(start.elapsed());
         return res;
@@ -1864,7 +1889,10 @@ unsafe fn handle_submit2(
         })
         .unwrap_or_else(|| unsafe { next(queue, n, submits, fence) });
         if res == OK {
-            guard((), || t.record_submit_trace(&access, d.tier.as_deref()));
+            guard((), || {
+                apply_submit_priority_updates(sparse.migrator.device, &d, &access.priority_updates);
+                t.record_submit_trace(&access, d.tier.as_deref());
+            });
         }
         t.add_time(start.elapsed());
         return res;
