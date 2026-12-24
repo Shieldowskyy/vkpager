@@ -1,5 +1,5 @@
 Name:           vkpager
-Version:        0.1.12
+Version:        0.1.13
 Release:        1%{?dist}
 Summary:        Implicit Vulkan layer that tiers VRAM to pinned host RAM
 License:        MIT OR Apache-2.0
@@ -7,6 +7,7 @@ URL:            https://github.com/Shieldowskyy/vkpager
 Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.tar.gz
 
 ExclusiveArch:  x86_64 aarch64
+%global debug_package %{nil}
 BuildRequires:  cargo >= 1.80
 BuildRequires:  rust >= 1.80
 %if 0%{?suse_version}

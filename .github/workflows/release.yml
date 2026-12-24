@@ -224,6 +224,7 @@ jobs:
           URL:            https://github.com/${{ github.repository }}
           Source0:        vkpager-linux-${arch}.tar.gz
           AutoReqProv:    no
+          %global debug_package %{nil}
           %define _build_id_links none
 
           %description
