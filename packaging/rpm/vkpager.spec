@@ -9,7 +9,11 @@ Source0:        %{url}/archive/refs/tags/v%{version}.tar.gz#/%{name}-%{version}.
 ExclusiveArch:  x86_64 aarch64
 BuildRequires:  cargo >= 1.80
 BuildRequires:  rust >= 1.80
+%if 0%{?suse_version}
+Requires:       libvulkan1
+%else
 Requires:       vulkan-loader
+%endif
 
 %description
 An implicit Vulkan layer written in Rust that tiers memory between VRAM and

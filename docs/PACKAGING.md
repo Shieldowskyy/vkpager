@@ -33,18 +33,27 @@ To publish or update on AUR:
    ```
 3. Push `PKGBUILD` and `.SRCINFO` to `ssh://aur@aur.archlinux.org/vkpager-bin.git`.
 
-## Fedora / Nobara / Bazzite (Copr)
+## Fedora / Nobara / Bazzite (Copr) & openSUSE (OBS)
 
-Recipe: [`packaging/rpm/vkpager.spec`](../packaging/rpm/vkpager.spec).
+Recipe: [`packaging/rpm/vkpager.spec`](../packaging/rpm/vkpager.spec) (handles
+both Fedora's `vulkan-loader` and openSUSE's `libvulkan1` via `%if 0%{?suse_version}`).
 
-To build locally with `rpmbuild` or hook up to **Fedora Copr**:
-- In Copr, create a project and configure **SCM** pointing to
+- **Fedora Copr:** create a project and configure **SCM** pointing to
   `https://github.com/Shieldowskyy/vkpager.git` with spec path
-  `packaging/rpm/vkpager.spec` (enable auto-rebuild on GitHub tags).
-- Users can then install via:
+  `packaging/rpm/vkpager.spec` (enable auto-rebuild on GitHub tags). Users
+  install via:
   ```bash
   sudo dnf copr enable <your-copr-user>/vkpager
   sudo dnf install vkpager
+  ```
+- **openSUSE Build Service (OBS — Tumbleweed / Leap):** create a package on
+  [build.opensuse.org](https://build.opensuse.org/) using the same
+  `packaging/rpm/vkpager.spec` and a `_service` (`obs_scm` / `tar_scm` +
+  `cargo_vendor`) pointing at `https://github.com/Shieldowskyy/vkpager.git`.
+  Users install via:
+  ```bash
+  sudo zypper addrepo https://download.opensuse.org/repositories/home:/<your-obs-user>/openSUSE_Tumbleweed/home:<your-obs-user>.repo
+  sudo zypper refresh && sudo zypper install vkpager
   ```
 
 ## Flatpak (Vulkan Layer Extension)
