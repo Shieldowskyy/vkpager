@@ -1,6 +1,6 @@
 # vkpager
 
-[![Release v0.1.10](https://img.shields.io/badge/release-v0.1.10-2ea44f?logo=github&logoColor=white)](https://github.com/Shieldowskyy/vkpager/releases)
+[![Release v0.1.11](https://img.shields.io/badge/release-v0.1.11-2ea44f?logo=github&logoColor=white)](https://github.com/Shieldowskyy/vkpager/releases)
 [![Pure Rust](https://img.shields.io/badge/language-Pure_Rust-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Vulkan](https://img.shields.io/badge/API-Vulkan_1.1%E2%80%931.4-AC162C?logo=vulkan&logoColor=white)](https://www.vulkan.org/)
 [![NVIDIA](https://img.shields.io/badge/NVIDIA-VRAM_Offload-76B900?logo=nvidia&logoColor=white)](#why-vkpager)
@@ -26,7 +26,7 @@ host RAM, and spilling excess buffers to host memory. The layer remains
 vendor-neutral using standard Vulkan APIs and automatically acts as a safe
 no-op pass-through on integrated / unified-memory GPUs.
 
-Status: **`v0.1.10` portable Linux release** (`x86_64` & `aarch64`, static CLI
+Status: **`v0.1.11` portable Linux release** (`x86_64` & `aarch64`, static CLI
 launcher + `glibc 2.28` Vulkan layer; milestones **M0–M8** & **M10** packaging
 completed: pass-through layer, stage-1 host-memory allocation spilling `tier`,
 per-submit resource tracking and trace replay, stage-2 64 KiB sparse 2D/3D

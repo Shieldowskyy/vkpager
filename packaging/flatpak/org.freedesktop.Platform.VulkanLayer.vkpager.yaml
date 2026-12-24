@@ -45,4 +45,4 @@ modules:
     sources:
       - type: git
         url: https://github.com/Shieldowskyy/vkpager.git
-        tag: v0.1.10
+        tag: v0.1.11
