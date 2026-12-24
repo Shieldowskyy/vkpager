@@ -155,7 +155,7 @@ pages 2D/3D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
 - **Watermarks, compaction & slab reclamation**: `core::PagePool` recycles the
   lowest free page index first (`BTreeSet`), packing live pages into lower
   16 MiB slabs. `Tiering::rebalance` drains VRAM from above `high_watermark`
-  (95%) down to `low_watermark` (85%) and caps promotions at `high_watermark`.
+  (98%) down to `low_watermark` (94%) and caps promotions at `high_watermark`.
   When VRAM slab footprint stays above target due to fragmentation,
   `Tiering::compact_vram` packs upper-slab pages down into lower free holes.
   Empty GPU-idle upper VRAM slabs and excess empty host slabs are freed back to

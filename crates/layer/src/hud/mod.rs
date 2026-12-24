@@ -388,17 +388,37 @@ impl HudEngine {
                 let (tier_vram, tier_host, _) = data.tier.as_ref().map_or((0, 0, 0), |t| t.usage());
                 let sparse_vram = ts.vram_used.saturating_mul(PAGE_SIZE);
                 let sparse_ram = ts.host_used.saturating_mul(PAGE_SIZE);
-                let vram_lim = vram_cap_pages.saturating_mul(PAGE_SIZE);
-                let ram_lim = host_cap_pages.saturating_mul(PAGE_SIZE);
-                let accounted_scratch = if vram_lim >= 256 * 1024 * 1024 {
+                let vram_pool_lim = vram_cap_pages.saturating_mul(PAGE_SIZE);
+                let ram_lim = host_cap_pages
+                    .saturating_mul(PAGE_SIZE)
+                    .saturating_add(tier_host);
+                let accounted_scratch = if vram_pool_lim >= 256 * 1024 * 1024 {
                     sparse.migrator.vram_scratch_bytes
                 } else {
                     0
                 };
-                let total_vram = sparse_vram
+                // `tier_vram` covers all non-vmem VRAM allocations AND vmem SubBackings /
+                // real_backings; `mip_tail_sum`, `accounted_scratch`, and `sparse_vram`
+                // cover the remaining disjoint sparse VRAM allocations.
+                let layer_vram = sparse_vram
                     .saturating_add(tier_vram)
                     .saturating_add(mip_tail_sum)
                     .saturating_add(accounted_scratch);
+                let (total_vram, vram_lim) = if let Some(tier) = &data.tier {
+                    if let Some(cap) = tier.explicit_vram_cap_bytes() {
+                        (layer_vram.min(cap), cap)
+                    } else {
+                        let phys = tier.phys_vram_bytes().max(vram_pool_lim);
+                        let proc_vram = tier.driver_process_vram_bytes().max(layer_vram);
+                        let gpu_used = tier
+                            .external_vram_bytes()
+                            .saturating_add(proc_vram)
+                            .min(phys);
+                        (gpu_used, phys)
+                    }
+                } else {
+                    (layer_vram, vram_pool_lim)
+                };
                 let total_ram = sparse_ram.saturating_add(tier_host);
                 let mig_bytes = sparse
                     .migrator
@@ -407,10 +427,21 @@ impl HudEngine {
                 (badge, total_vram, vram_lim, total_ram, ram_lim, mig_bytes)
             } else if let Some(tier) = &data.tier {
                 let (tv, th, _) = tier.usage();
+                let (vram_used, vram_lim) = if let Some(cap) = tier.explicit_vram_cap_bytes() {
+                    (tv.min(cap), cap)
+                } else {
+                    let phys = tier.phys_vram_bytes().max(tier.vram_limit_bytes());
+                    let proc_vram = tier.driver_process_vram_bytes().max(tv);
+                    let gpu_used = tier
+                        .external_vram_bytes()
+                        .saturating_add(proc_vram)
+                        .min(phys);
+                    (gpu_used, phys)
+                };
                 (
                     BadgeState::Tier,
-                    tv,
-                    tier.vram_limit_bytes(),
+                    vram_used,
+                    vram_lim,
                     th,
                     tier.host_limit_bytes(),
                     0,

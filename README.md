@@ -182,7 +182,7 @@ vkpager [OPTIONS] [--] <COMMAND> [ARGS...]
 |------|---------|-------------|
 | `--mode <sparse\|tier\|passthrough\|off>` | `sparse` | `sparse`: 64 KiB sparse 2D/3D texture paging + buffer host spill (falls back to `tier` on Vulkan 1.0). `tier`: allocation-time host-RAM spill only. `passthrough` / `off`: no-op. |
 | `--report-vram-mb <off\|auto\|MB>` | `off` | Virtual VRAM size advertised to the application (`auto` = physical VRAM + pinned host spill pool; `<MB>` = fixed target floor such as `16384`). Never shrinks below physical VRAM. |
-| `--vram-fraction <0.0..1.0>` | `0.90` | Fraction of available VRAM budget usable before spilling/evicting to RAM. |
+| `--vram-fraction <0.0..1.0>` | `0.95` | Fraction of physical VRAM usable by the game before spilling/evicting to RAM (capped by `heapBudget - headroom`). |
 | `--host-fraction <0.0..1.0>` | `0.20` | Fraction of total system RAM allowed for the pinned spill pool. |
 | `--vram-limit-mb <MB>` | unset | Hard cap on `vkpager`'s virtual VRAM pool in MiB (useful for deterministic overcommit testing without exhausting physical VRAM). |
 | `--migrate-mbps <MB/s>` | `2048` | Steady-state background migration bandwidth limit in MiB/s (`0` = unlimited; emergency evictions above the high watermark bypass pacing). |
@@ -222,7 +222,7 @@ All variables fall back safely to defaults on invalid input (full table in
 - **Watermarks & desktop headroom:**
   - `VKPAGER_VRAM_HEADROOM_MB=256` — physical VRAM reserved for Wayland/X11
     compositors and background apps.
-  - `VKPAGER_HIGH_WATERMARK=95` / `VKPAGER_LOW_WATERMARK=85` — VRAM usage
+  - `VKPAGER_HIGH_WATERMARK=98` / `VKPAGER_LOW_WATERMARK=94` — VRAM usage
     percentages that trigger trimming to RAM and cap hot-page promotions.
   - `VKPAGER_SPARSE_MIN_KB=256` — minimum resource size (min `64` KiB) eligible
     for sparse residency.

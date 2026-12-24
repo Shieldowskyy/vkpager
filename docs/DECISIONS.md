@@ -139,3 +139,10 @@ Format: date, decision, alternatives considered, reason.
   4. Poll `MemAvailable` from `/proc/meminfo` every 500 ms across `Tier` and `SparseEngine`, preserving up to 1 GiB (`min(1 GiB, MemTotal / 8)`) of system RAM headroom without self-usage feedback and dropping idle host-slab hysteresis to 0 under host RAM pressure.
   5. Make `Watchdog` progressive (`evaluate_wait`): trip immediately on `VK_ERROR_DEVICE_LOST`, extend waits when `app_timeline` or `mig_timeline` advances during heavy shader-compile / loading screens, and require 3 consecutive zero-progress timeout windows before permanently disabling sparse migrations.
 - Reason: closes five real-game reliability hazards (D3D12 placed-buffer aliasing corruption, `SIGSEGV` / queue races on app-owned `vkQueueBindSparse`, bindless `VK_EXT_descriptor_heap` desync in modern DXVK, Linux `oom-killer` under high host RAM pressure, and false watchdog trips on multi-second loading dispatches).
+
+## 2026-12-24: Full-VRAM utilization policy and true physical GPU VRAM HUD reporting
+- Decision:
+  1. Compute per-heap process VRAM ceiling as `min(heapSize * vram_fraction, min(heapSize, heapBudget) - headroom)` and subtract untracked in-process VRAM (`heapUsage - ourVramBytes`) afterwards, rather than multiplying `(heapBudget - untracked)` by `vram_fraction`.
+  2. Raise default `vram_fraction` from `0.90` to `0.95` and default `low_watermark_pct` / `high_watermark_pct` from `85% / 95%` to `94% / 98%`, and balance `tier.force_vram` on `vmem` `SubBacking` / `real_backing` VRAM allocations.
+  3. Display total physical GPU VRAM (`external_vram + process_vram` / `phys_vram_bytes`, e.g. `X.X / 8.0G`) in the WSI HUD overlay unless an explicit `--vram-limit-mb` test cap is active.
+- Reason: previously, multiplying `(heapBudget - untracked)` by `0.90` after desktop usage and non-vmem Render Target / ReBAR allocations, combined with an `85%` low-watermark drain, left ~1–1.5 GiB of an 8 GiB GPU idle while displaying the shrunk sparse-only sub-budget (`~3.0 GiB`) as the HUD's VRAM denominator.

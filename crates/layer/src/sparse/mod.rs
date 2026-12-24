@@ -391,10 +391,11 @@ impl SparseEngine {
         }
 
         log::info!(
-            "sparse mode active: buffers={}, images2d={}, images3d={}, vram_pool={} MiB, host_pool={} MiB, vram_type={}, host_type={}, transfer_q={:?}, sparse_q={:?}",
+            "sparse mode active: buffers={}, images2d={}, images3d={}, gpu_vram={} MiB, vram_pool={} MiB, host_pool={} MiB, vram_type={}, host_type={}, transfer_q={:?}, sparse_q={:?}",
             engine.sparse_buffers,
             engine.sparse_images,
             engine.sparse_images_3d,
+            phys_vram_bytes >> 20,
             (vram_limit_pages * PAGE_SIZE) >> 20,
             (host_limit_pages * PAGE_SIZE) >> 20,
             probed.vram_type,
@@ -1488,6 +1489,7 @@ impl SparseEngine {
         // SAFETY: `info` and `flags_info` live for the call.
         let r = unsafe { (fp.allocate_memory)(device, &info, std::ptr::null(), &mut real) };
         if r == vk::Result::SUCCESS {
+            tier.force_vram(vram_heap, size);
             tier.commit(
                 vk::Handle::as_raw(real),
                 size,
@@ -2653,12 +2655,27 @@ impl SparseEngine {
             {
                 *progress = (now, total_migrated);
                 drop(progress);
+                let (tier_vram, tier_host, _) = self.tier.usage();
+                let sparse_vram = stats.vram_used.saturating_mul(PAGE_SIZE);
+                let sparse_ram = stats.host_used.saturating_mul(PAGE_SIZE);
+                let phys_vram = self.tier.phys_vram_bytes();
+                let gpu_used = self
+                    .tier
+                    .external_vram_bytes()
+                    .saturating_add(
+                        self.tier
+                            .driver_process_vram_bytes()
+                            .max(sparse_vram.saturating_add(tier_vram)),
+                    )
+                    .min(phys_vram);
                 log::info!(
-                    "sparse status: vram={}/{} MiB, ram={}/{} MiB, migrated={} MiB (+{} MiB)",
-                    stats.vram_used.saturating_mul(PAGE_SIZE) >> 20,
+                    "sparse status: gpu_vram={}/{} MiB (sparse={}/{} MiB), ram={}/{} MiB, migrated={} MiB (+{} MiB)",
+                    gpu_used >> 20,
+                    phys_vram >> 20,
+                    sparse_vram >> 20,
                     stats.vram_limit.saturating_mul(PAGE_SIZE) >> 20,
-                    stats.host_used.saturating_mul(PAGE_SIZE) >> 20,
-                    stats.host_limit.saturating_mul(PAGE_SIZE) >> 20,
+                    sparse_ram.saturating_add(tier_host) >> 20,
+                    stats.host_limit.saturating_mul(PAGE_SIZE).saturating_add(tier_host) >> 20,
                     total_migrated >> 20,
                     delta.div_ceil(1 << 20),
                 );
@@ -2849,10 +2866,23 @@ impl SparseEngine {
         let mut changed = false;
 
         if let Some(samples) = &vram_samples {
-            let our_vram = st
-                .arena
-                .vram_allocated_bytes()
-                .saturating_add(st.pinned_vram_bytes);
+            self.tier.update_live_vram_telemetry(samples);
+            let arena_vram = st.arena.vram_allocated_bytes();
+            let mip_tails: u64 = st.mip_tail_bytes.values().copied().sum();
+            let accounted_scratch =
+                if st.vram_limit_pages.saturating_mul(PAGE_SIZE) >= 256 * 1024 * 1024 {
+                    self.migrator.vram_scratch_bytes
+                } else {
+                    0
+                };
+            let sparse_non_tier_vram = arena_vram
+                .saturating_add(mip_tails)
+                .saturating_add(accounted_scratch);
+            let _ = self
+                .tier
+                .refresh_budgets(cfg, samples, sparse_non_tier_vram);
+
+            let our_vram = arena_vram.saturating_add(st.pinned_vram_bytes);
             if let Some(new_total_bytes) =
                 crate::tier::sum_vram_limit_bytes(cfg, &self.heap_sizes, samples, our_vram)
             {

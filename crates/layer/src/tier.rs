@@ -4,7 +4,7 @@
 //! driver, so it is unit-tested with synthetic memory properties.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -64,8 +64,11 @@ struct State {
     records: HashMap<u64, (u64, Pool)>,
 }
 
-/// Computes a heap's VRAM limit in bytes from `VK_EXT_memory_budget` data,
-/// fraction, headroom, and optional cap while avoiding self-usage feedback.
+/// Computes a heap's VRAM limit in bytes for layer-managed allocations from
+/// `VK_EXT_memory_budget` data, `vram_fraction` (applied to physical `heap_size`),
+/// compositor `vram_headroom_mb` (preserved below live `heap_budget`), and any
+/// untracked in-process VRAM (`heap_usage - our_vram_bytes`), avoiding both
+/// self-usage feedback and double-scaling after desktop/RT usage.
 #[must_use]
 pub fn compute_vram_limit_bytes(
     cfg: &LayerConfig,
@@ -79,12 +82,12 @@ pub fn compute_vram_limit_bytes(
     } else {
         heap_size
     };
-    let untracked = heap_usage.saturating_sub(our_vram_bytes);
-    let avail = base.saturating_sub(untracked);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let scaled = (avail as f64 * cfg.vram_fraction) as u64;
-    let headroom_cap = avail.saturating_sub(cfg.vram_headroom_mb.saturating_mul(MIB));
-    let mut limit = scaled.min(headroom_cap);
+    let fraction_cap = (heap_size as f64 * cfg.vram_fraction) as u64;
+    let headroom_cap = base.saturating_sub(cfg.vram_headroom_mb.saturating_mul(MIB));
+    let process_budget = fraction_cap.min(headroom_cap);
+    let untracked = heap_usage.saturating_sub(our_vram_bytes);
+    let mut limit = process_budget.saturating_sub(untracked);
     if let Some(cap_mb) = cfg.vram_limit_mb {
         limit = limit.min(cap_mb.saturating_mul(MIB));
     }
@@ -160,6 +163,10 @@ pub struct Tier {
     host_visible_mask: u32,
     device_only_fallback: Option<u32>,
     pure_device_local_mask: u32,
+    phys_vram_bytes: u64,
+    explicit_vram_cap_bytes: Option<u64>,
+    external_vram_bytes: AtomicU64,
+    driver_process_vram_bytes: AtomicU64,
     total_ram_bytes: u64,
     kinds: Vec<Kind>,
     incompatible: AtomicBool,
@@ -312,6 +319,18 @@ impl Tier {
                 };
             }
         }
+        let phys_vram_bytes: u64 = heap_sizes.values().copied().sum();
+        let init_external_vram: u64 = heap_sizes
+            .iter()
+            .map(|(&h, &sz)| {
+                let b = heap_budgets.get(h as usize).copied().unwrap_or(0);
+                if b > 0 {
+                    sz.saturating_sub(sz.min(b))
+                } else {
+                    0
+                }
+            })
+            .sum();
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let host_limit = (ram as f64 * cfg.host_fraction) as u64;
         Some(Self {
@@ -319,6 +338,10 @@ impl Tier {
             host_visible_mask,
             device_only_fallback,
             pure_device_local_mask: mask,
+            phys_vram_bytes,
+            explicit_vram_cap_bytes: cfg.vram_limit_mb.map(|mb| mb.saturating_mul(MIB)),
+            external_vram_bytes: AtomicU64::new(init_external_vram),
+            driver_process_vram_bytes: AtomicU64::new(0),
             total_ram_bytes: ram,
             kinds,
             incompatible: AtomicBool::new(false),
@@ -457,6 +480,56 @@ impl Tier {
         None
     }
 
+    /// Updates cached physical GPU VRAM telemetry (`external_vram_bytes` used by
+    /// desktop/other processes and `driver_process_vram_bytes` reported for this
+    /// process) from live `VK_EXT_memory_budget` `(budget, usage)` samples.
+    pub fn update_live_vram_telemetry(&self, samples: &[(u64, u64)]) {
+        let st = self.state.lock();
+        let mut ext = 0u64;
+        let mut proc_used = 0u64;
+        let mut saw_budget = false;
+        for (&heap, &heap_size) in &st.heap_sizes {
+            let (b, u) = samples.get(heap as usize).copied().unwrap_or((0, 0));
+            if b > 0 {
+                saw_budget = true;
+                ext = ext.saturating_add(heap_size.saturating_sub(heap_size.min(b)));
+                proc_used = proc_used.saturating_add(u);
+            }
+        }
+        drop(st);
+        if saw_budget {
+            self.external_vram_bytes.store(ext, Ordering::Relaxed);
+            self.driver_process_vram_bytes
+                .store(proc_used, Ordering::Relaxed);
+        }
+    }
+
+    /// Total physical size of all discrete `DEVICE_LOCAL` VRAM heaps in bytes.
+    #[must_use]
+    pub fn phys_vram_bytes(&self) -> u64 {
+        self.phys_vram_bytes
+    }
+
+    /// Explicit `--vram-limit-mb` cap in bytes, when configured.
+    #[must_use]
+    pub fn explicit_vram_cap_bytes(&self) -> Option<u64> {
+        self.explicit_vram_cap_bytes
+    }
+
+    /// Physical VRAM occupied by external processes (compositor, browser, GSP)
+    /// according to the latest `VK_EXT_memory_budget` sample.
+    #[must_use]
+    pub fn external_vram_bytes(&self) -> u64 {
+        self.external_vram_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Total physical VRAM used by this process according to the latest
+    /// `VK_EXT_memory_budget` `heapUsage` sample.
+    #[must_use]
+    pub fn driver_process_vram_bytes(&self) -> u64 {
+        self.driver_process_vram_bytes.load(Ordering::Relaxed)
+    }
+
     /// Recomputes per-heap VRAM limits from live `(budget, usage)` samples.
     /// Applies 4 MiB hysteresis; returns `Some(new_total_bytes)` when changed.
     pub fn refresh_budgets(
@@ -465,6 +538,7 @@ impl Tier {
         samples: &[(u64, u64)],
         extra_vram_bytes: u64,
     ) -> Option<u64> {
+        self.update_live_vram_telemetry(samples);
         let mut st = self.state.lock();
         let mut changed = false;
         let mut total = 0u64;
@@ -478,7 +552,8 @@ impl Tier {
                 continue;
             };
             let our_vram = budget.used().saturating_add(extra_vram_bytes);
-            let new_limit = compute_vram_limit_bytes(cfg, heap_size, b, u, our_vram);
+            let combined_limit = compute_vram_limit_bytes(cfg, heap_size, b, u, our_vram);
+            let new_limit = combined_limit.saturating_sub(extra_vram_bytes);
             if new_limit > 0 && budget.limit().abs_diff(new_limit) >= 4 * MIB {
                 budget.set_limit(new_limit);
                 changed = true;
@@ -959,6 +1034,29 @@ mod tests {
         assert_eq!(
             compute_host_limit_bytes(&c, 16 * GIB, Some(200 * MIB), 2 * GIB),
             2 * GIB - 312 * MIB
+        );
+    }
+
+    #[test]
+    fn full_8gib_vram_utilization_with_desktop_and_non_sparse_game_allocs() {
+        let c = LayerConfig::default(); // vram_fraction = 0.95, headroom = 256 MiB
+        let heap_size = 8192 * MIB;
+        // Desktop/compositor holds 1780 MiB -> driver reports heapBudget = 6412 MiB.
+        let heap_budget = 6412 * MIB;
+        // Game already allocated 2900 MiB of dedicated Render Targets / ReBAR buffers.
+        let non_sparse_game_vram = 2900 * MIB;
+        let sparse_vram = 1000 * MIB;
+        let heap_usage = non_sparse_game_vram + sparse_vram;
+
+        // Remaining sparse+vmem limit must allow filling all the way to
+        // (heapBudget - 256 MiB headroom) = 6156 MiB total process VRAM (3256 MiB sparse),
+        // so total physical GPU VRAM reaches 1780 + 6156 = 7936 / 8192 MiB (96.9%).
+        let sparse_limit =
+            compute_vram_limit_bytes(&c, heap_size, heap_budget, heap_usage, sparse_vram);
+        assert_eq!(sparse_limit, (6412 - 256 - 2900) * MIB);
+        assert_eq!(
+            1780 * MIB + non_sparse_game_vram + sparse_limit,
+            (8192 - 256) * MIB
         );
     }
 }

@@ -91,9 +91,9 @@ pub struct LayerConfig {
     pub vram_limit_mb: Option<u64>,
     /// Minimum resource size eligible for sparse creation, in KiB (`VKPAGER_SPARSE_MIN_KB`).
     pub sparse_min_kb: u64,
-    /// Low VRAM watermark percentage (`VKPAGER_LOW_WATERMARK`, default 85).
+    /// Low VRAM watermark percentage (`VKPAGER_LOW_WATERMARK`, default 94).
     pub low_watermark_pct: u8,
-    /// High VRAM watermark percentage (`VKPAGER_HIGH_WATERMARK`, default 95).
+    /// High VRAM watermark percentage (`VKPAGER_HIGH_WATERMARK`, default 98).
     pub high_watermark_pct: u8,
     /// Optional comma-separated allow-list of app/exe patterns (`VKPAGER_ALLOW_APPS`).
     pub allow_apps: Vec<String>,
@@ -117,13 +117,13 @@ impl Default for LayerConfig {
         Self {
             disabled: false,
             mode: Mode::Passthrough,
-            vram_fraction: 0.90,
+            vram_fraction: 0.95,
             host_fraction: 0.20,
             vram_headroom_mb: 256,
             vram_limit_mb: None,
             sparse_min_kb: 256,
-            low_watermark_pct: 85,
-            high_watermark_pct: 95,
+            low_watermark_pct: 94,
+            high_watermark_pct: 98,
             allow_apps: Vec::new(),
             deny_apps: Vec::new(),
             watchdog_ms: 2000,
