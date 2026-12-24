@@ -204,6 +204,126 @@ jobs:
           build_deb x86_64 amd64
           build_deb aarch64 arm64
 
+      - name: Build RPM packages (.rpm for Fedora & openSUSE)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq rpm
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          build_rpm() {
+            local arch="$1"
+            local top="$PWD/rpm-work-${arch}"
+            rm -rf "$top"
+            mkdir -p "$top"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+            cp "release-staging/vkpager-linux-${arch}.tar.gz" "$top/SOURCES/"
+            cat > "$top/SPECS/vkpager.spec" <<EOF
+          Name:           vkpager
+          Version:        ${VER}
+          Release:        1
+          Summary:        Implicit Vulkan layer that tiers VRAM to pinned host RAM
+          License:        MIT OR Apache-2.0
+          URL:            https://github.com/${{ github.repository }}
+          Source0:        vkpager-linux-${arch}.tar.gz
+          AutoReqProv:    no
+          %define _build_id_links none
+
+          %description
+          Implicit Vulkan layer that tiers VRAM to pinned host RAM on Linux NVIDIA GPUs.
+
+          %prep
+          %setup -q -n vkpager-linux-${arch}
+
+          %install
+          install -Dm755 bin/vkpager %{buildroot}/usr/bin/vkpager
+          install -Dm755 lib/vkpager/libvkpager_layer.so %{buildroot}/usr/lib/vkpager/libvkpager_layer.so
+          install -dm755 %{buildroot}/usr/share/vulkan/implicit_layer.d
+          cat > %{buildroot}/usr/share/vulkan/implicit_layer.d/vkpager_layer.json <<'JSON'
+          {
+            "file_format_version": "1.2.0",
+            "layer": {
+              "name": "VK_LAYER_VKPAGER_pager",
+              "type": "GLOBAL",
+              "library_path": "/usr/lib/vkpager/libvkpager_layer.so",
+              "api_version": "1.3.0",
+              "implementation_version": "1",
+              "description": "vkpager: VRAM/RAM memory tiering layer",
+              "functions": {
+                "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+              },
+              "enable_environment": { "VKPAGER_ENABLE": "1" },
+              "disable_environment": { "VKPAGER_DISABLE": "1" }
+            }
+          }
+          JSON
+
+          %files
+          %license LICENSE-MIT LICENSE-APACHE
+          /usr/bin/vkpager
+          /usr/lib/vkpager/libvkpager_layer.so
+          /usr/share/vulkan/implicit_layer.d/vkpager_layer.json
+          EOF
+            rpmbuild --target "${arch}" --define "_topdir $top" -bb "$top/SPECS/vkpager.spec"
+            cp "$top/RPMS/${arch}/vkpager-${VER}-1.${arch}.rpm" "release-staging/"
+          }
+          build_rpm x86_64
+          build_rpm aarch64
+
+      - name: Build Arch packages (.pkg.tar.zst)
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          BDATE="$(date +%s)"
+          build_arch() {
+            local arch="$1"
+            local work="arch-work-${arch}"
+            rm -rf "$work"
+            mkdir -p "$work/usr/bin" "$work/usr/lib/vkpager" \
+              "$work/usr/share/vulkan/implicit_layer.d" "$work/usr/share/licenses/vkpager"
+            tar -xzf "release-staging/vkpager-linux-${arch}.tar.gz" -C "$work"
+            cp "$work/vkpager-linux-${arch}/bin/vkpager" "$work/usr/bin/vkpager"
+            cp "$work/vkpager-linux-${arch}/lib/vkpager/libvkpager_layer.so" "$work/usr/lib/vkpager/libvkpager_layer.so"
+            cp LICENSE-MIT LICENSE-APACHE "$work/usr/share/licenses/vkpager/"
+            rm -rf "$work/vkpager-linux-${arch}"
+            chmod 0755 "$work/usr/bin/vkpager" "$work/usr/lib/vkpager/libvkpager_layer.so"
+            cat > "$work/usr/share/vulkan/implicit_layer.d/vkpager_layer.json" <<'EOF'
+          {
+            "file_format_version": "1.2.0",
+            "layer": {
+              "name": "VK_LAYER_VKPAGER_pager",
+              "type": "GLOBAL",
+              "library_path": "/usr/lib/vkpager/libvkpager_layer.so",
+              "api_version": "1.3.0",
+              "implementation_version": "1",
+              "description": "vkpager: VRAM/RAM memory tiering layer",
+              "functions": {
+                "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion"
+              },
+              "enable_environment": { "VKPAGER_ENABLE": "1" },
+              "disable_environment": { "VKPAGER_DISABLE": "1" }
+            }
+          }
+          EOF
+            local size
+            size="$(du -sb "$work/usr" | awk '{print $1}')"
+            cat > "$work/.PKGINFO" <<EOF
+          pkgname = vkpager
+          pkgbase = vkpager
+          pkgver = ${VER}-1
+          pkgdesc = Implicit Vulkan layer that tiers VRAM to pinned host RAM
+          url = https://github.com/${{ github.repository }}
+          builddate = ${BDATE}
+          packager = Shieldziak <https://github.com/${{ github.repository }}>
+          size = ${size}
+          arch = ${arch}
+          license = MIT
+          license = Apache-2.0
+          depend = glibc
+          depend = vulkan-icd-loader
+          EOF
+            tar --zstd -C "$work" -cf "release-staging/vkpager-${VER}-1-${arch}.pkg.tar.zst" .PKGINFO usr
+          }
+          build_arch x86_64
+          build_arch aarch64
+
       - name: Prepare release assets and SHA256SUMS
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
@@ -216,6 +336,10 @@ jobs:
             vkpager-linux-aarch64.tar.gz \
             "vkpager_${VER}_amd64.deb" \
             "vkpager_${VER}_arm64.deb" \
+            "vkpager-${VER}-1.x86_64.rpm" \
+            "vkpager-${VER}-1.aarch64.rpm" \
+            "vkpager-${VER}-1-x86_64.pkg.tar.zst" \
+            "vkpager-${VER}-1-aarch64.pkg.tar.zst" \
             install.sh > SHA256SUMS
           cat SHA256SUMS
 
@@ -232,9 +356,11 @@ jobs:
 
           *(Or always track the latest release: \`curl -fsSL https://github.com/${{ github.repository }}/releases/latest/download/install.sh | sh\`)*
 
-          ### Distro Packages
-          - **Debian / Ubuntu (\`.deb\`):** download \`vkpager_${VER}_amd64.deb\` (or \`arm64.deb\`) from the assets below and run \`sudo apt install ./vkpager_${VER}_amd64.deb\`.
-          - **Arch / CachyOS (AUR), Fedora / Nobara / Bazzite (Copr), Flatpak:** recipes and instructions in [\`docs/PACKAGING.md\`](https://github.com/${{ github.repository }}/blob/${TAG}/docs/PACKAGING.md) (\`packaging/aur/PKGBUILD\`, \`packaging/rpm/vkpager.spec\`, \`packaging/flatpak/org.freedesktop.Platform.VulkanLayer.vkpager.yaml\`).
+          ### Native Distro Packages (attached below)
+          - **Debian / Ubuntu (\`.deb\`):** \`sudo apt install ./vkpager_${VER}_amd64.deb\` (or \`arm64.deb\`)
+          - **Fedora / Nobara / Bazzite / openSUSE (\`.rpm\`):** \`sudo dnf install ./vkpager-${VER}-1.x86_64.rpm\` or \`sudo zypper install ./vkpager-${VER}-1.x86_64.rpm\`
+          - **Arch / CachyOS / Manjaro (\`.pkg.tar.zst\`):** \`sudo pacman -U ./vkpager-${VER}-1-x86_64.pkg.tar.zst\`
+          - **AUR / Copr / OBS / Flatpak recipes:** see [\`docs/PACKAGING.md\`](https://github.com/${{ github.repository }}/blob/${TAG}/docs/PACKAGING.md).
 
           ### Steam Launch Options (single-player games only)
           - **Prevent out-of-VRAM crashes:**
@@ -267,5 +393,9 @@ jobs:
             release-staging/vkpager-linux-aarch64.tar.gz
             release-staging/vkpager_*_amd64.deb
             release-staging/vkpager_*_arm64.deb
+            release-staging/vkpager-*-1.x86_64.rpm
+            release-staging/vkpager-*-1.aarch64.rpm
+            release-staging/vkpager-*-1-x86_64.pkg.tar.zst
+            release-staging/vkpager-*-1-aarch64.pkg.tar.zst
             release-staging/install.sh
             release-staging/SHA256SUMS
