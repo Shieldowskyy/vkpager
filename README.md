@@ -1,6 +1,6 @@
 # vkpager
 
-[![Release v0.1.1](https://img.shields.io/badge/release-v0.1.1-2ea44f?logo=github&logoColor=white)](https://github.com/Shieldowskyy/vkpager/releases)
+[![Release v0.1.2](https://img.shields.io/badge/release-v0.1.2-2ea44f?logo=github&logoColor=white)](https://github.com/Shieldowskyy/vkpager/releases)
 [![Pure Rust](https://img.shields.io/badge/language-Pure_Rust-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Vulkan](https://img.shields.io/badge/API-Vulkan_1.1%E2%80%931.4-AC162C?logo=vulkan&logoColor=white)](https://www.vulkan.org/)
 [![NVIDIA](https://img.shields.io/badge/NVIDIA-VRAM_Offload-76B900?logo=nvidia&logoColor=white)](#why-vkpager)
@@ -26,14 +26,15 @@ host RAM, and spilling excess buffers to host memory. The layer remains
 vendor-neutral using standard Vulkan APIs and automatically acts as a safe
 no-op pass-through on integrated / unified-memory GPUs.
 
-Status: **`v0.1.1` portable Linux release** (`x86_64` & `aarch64`, static CLI
+Status: **`v0.1.2` portable Linux release** (`x86_64` & `aarch64`, static CLI
 launcher + `glibc 2.28` Vulkan layer; milestones **M0–M8** & **M10** packaging
 completed: pass-through layer, stage-1 host-memory allocation spilling `tier`,
 per-submit resource tracking and trace replay, stage-2 64 KiB sparse 2D/3D
 texture migration `sparse` with timeline semaphores, dynamic
 `VK_EXT_memory_budget` watermarks with compositor headroom and
-watchdog/app-filter safety nets, plus DXVK, VKD3D-Proton, Wayland, X11,
-multi-device, and multi-GPU compatibility). See [ROADMAP.md](ROADMAP.md).
+watchdog/app-filter safety nets, built-in zero-dependency Vulkan WSI in-game HUD
+overlay (`--hud`), plus DXVK, VKD3D-Proton, Wayland, X11, multi-device, and
+multi-GPU compatibility). See [ROADMAP.md](ROADMAP.md).
 
 ## Documentation
 
@@ -51,7 +52,7 @@ multi-device, and multi-GPU compatibility). See [ROADMAP.md](ROADMAP.md).
   accounting, and trace replay (`#![forbid(unsafe_code)]`, no Vulkan dependency)
 - `crates/layer` — implicit Vulkan layer `cdylib` (loader negotiation, dispatch
   firewall, allocation interception, usage tracking, sparse migration engine,
-  optional virtual VRAM reporting)
+  optional virtual VRAM reporting, built-in WSI in-game HUD overlay)
 - `crates/cli` — self-configuring `vkpager` launcher binary (auto-locates
   `libvkpager_layer.so`, generates the implicit-layer manifest, sets env vars
   and Steam/Proton paths, streams live logs to stderr)
@@ -104,6 +105,10 @@ Right-click the game in Steam → **Properties** → **General** → **Launch Op
   ```bash
   $HOME/.local/bin/vkpager %command%
   ```
+- **With live in-game HUD overlay** (top-right corner by default, works alongside MangoHud):
+  ```bash
+  $HOME/.local/bin/vkpager --hud %command%
+  ```
 - **Game refuses to start or locks texture settings ("Not enough VRAM"):**
   ```bash
   $HOME/.local/bin/vkpager --report-vram-mb auto %command%
@@ -141,6 +146,8 @@ flatpak override --user --filesystem=~/.local/bin:ro --filesystem=~/.local/lib/v
 | Goal | Steam Launch Options |
 |------|----------------------|
 | Prevent crashes when VRAM runs out | `$HOME/.local/bin/vkpager %command%` |
+| Show live in-game VRAM / RAM offload / PCIe HUD overlay | `$HOME/.local/bin/vkpager --hud %command%` |
+| Compact single-line HUD bar | `$HOME/.local/bin/vkpager --hud compact %command%` |
 | Bypass minimum-VRAM checks / unlock Ultra textures | `$HOME/.local/bin/vkpager --report-vram-mb auto %command%` |
 | Fake 16 GB VRAM specifically | `$HOME/.local/bin/vkpager --report-vram-mb 16384 %command%` |
 | Allow using more system RAM (e.g. 35% on a 32+ GB RAM PC) | `$HOME/.local/bin/vkpager --host-fraction 0.35 --report-vram-mb auto %command%` |
@@ -150,6 +157,10 @@ flatpak override --user --filesystem=~/.local/bin:ro --filesystem=~/.local/lib/v
 
 ### 4. How do I know it's working?
 
+- **In-game HUD (easiest):** add `--hud` (`$HOME/.local/bin/vkpager --hud %command%`)
+  to see a live MangoHud-style overlay in the top-right corner showing your mode
+  (`SPARSE` / `TIER`), FPS & frame time, physical VRAM bar, system RAM offload
+  (`+GiB`), PCIe migration throughput (`MB/s`), and a 48-frame activity graph.
 - **From terminal:** you will see `[vkpager] launching ...` followed by
   `sparse mode active`, and `sparse status: vram=... ram=... migrated=...` once
   memory starts paging to RAM.
@@ -175,6 +186,7 @@ vkpager [OPTIONS] [--] <COMMAND> [ARGS...]
 | `--host-fraction <0.0..1.0>` | `0.20` | Fraction of total system RAM allowed for the pinned spill pool. |
 | `--vram-limit-mb <MB>` | unset | Hard cap on `vkpager`'s virtual VRAM pool in MiB (useful for deterministic overcommit testing without exhausting physical VRAM). |
 | `--migrate-mbps <MB/s>` | `2048` | Steady-state background migration bandwidth limit in MiB/s (`0` = unlimited; emergency evictions above the high watermark bypass pacing). |
+| `--hud [POS]` | `off` (`top-right` when passed bare) | Live in-game Vulkan swapchain overlay: `top-right` (default, coexists with MangoHud), `top-left`, `bottom-right`, `bottom-left`, `compact` (or `compact-tl`/`compact-br`/`compact-bl`), `off`. |
 | `--log <off\|error\|warn\|info\|debug\|trace>` | `info` | Console (`stderr`) log verbosity. |
 | `-q`, `--quiet` | off | Suppresses the `[vkpager] launching ...` banner and defaults `--log` to `warn`. |
 | `--layer-lib <PATH>` | auto | Explicit path to `libvkpager_layer.so` (also overridable via `VKPAGER_LAYER_LIB`). |
