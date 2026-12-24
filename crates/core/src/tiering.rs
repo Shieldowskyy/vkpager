@@ -211,7 +211,7 @@ impl Tiering {
             return Err(oom);
         }
         if vram_free < need {
-            self.evict_pages(need - vram_free, &mut moves, &can_evict);
+            self.evict_pages(need - vram_free, &mut moves, &can_evict, false);
         }
         let pages = self.take_pages(count, class.is_pinned()).ok_or(oom)?;
         let id = self.table.insert(Allocation {
@@ -362,9 +362,26 @@ impl Tiering {
     /// Render Targets, or Resizable BAR upload buffers) fit inside VRAM.
     #[must_use]
     pub fn evict_vram_pages(&mut self, want: u64) -> Vec<Move> {
+        self.evict_vram_pages_with_filter(want, |_| true)
+    }
+
+    /// Like [`Self::evict_vram_pages`], skipping allocations where `can_evict`
+    /// returns `false` so blocked victims do not stall VRAM eviction.
+    #[must_use]
+    pub fn evict_vram_pages_with_filter(
+        &mut self,
+        want: u64,
+        can_evict: impl Fn(AllocId) -> bool,
+    ) -> Vec<Move> {
         let mut moves = Vec::new();
         if want > 0 {
-            self.evict_pages(want, &mut moves, &|_| true);
+            let done = self.evict_pages(want, &mut moves, &can_evict, false);
+            if done < want {
+                // Under emergency VRAM pressure (e.g., bindless games touching
+                // nearly every texture per submit), fall back to non-pinned
+                // current-submit allocations so VRAM does not overflow to PCIe.
+                self.evict_pages(want - done, &mut moves, &can_evict, true);
+            }
         }
         moves
     }
@@ -376,6 +393,18 @@ impl Tiering {
     /// `budget` bounds the number of page moves per call; it is soft and may
     /// be exceeded by one eviction. Returns the moves the caller must realize.
     pub fn rebalance(&mut self, budget: usize) -> Vec<Move> {
+        self.rebalance_with_filter(budget, |_| true)
+    }
+
+    /// Like [`Self::rebalance`], skipping allocations where `can_migrate`
+    /// returns `false` during both eviction and promotion so blocked images
+    /// (for example under foreign queue-family ownership) do not cause
+    /// head-of-line blocking.
+    pub fn rebalance_with_filter(
+        &mut self,
+        budget: usize,
+        can_migrate: impl Fn(AllocId) -> bool,
+    ) -> Vec<Move> {
         let mut moves = Vec::new();
         if budget == 0 {
             return moves;
@@ -386,7 +415,16 @@ impl Tiering {
         if self.vram.used() > high_pages {
             let excess = self.vram.used().saturating_sub(low_pages);
             let want = excess.min(budget as u64);
-            self.evict_pages(want, &mut moves, &|_| true);
+            let done = self.evict_pages(want, &mut moves, &can_migrate, false);
+            if done < want {
+                // Bindless games can mark almost all textures as touched in the
+                // current submit; when over `high_pages`, allow evicting
+                // non-pinned protected allocations after cold ones run out.
+                self.evict_pages(want - done, &mut moves, &can_migrate, true);
+            }
+            // Do not immediately promote freshly evicted pages back up to
+            // `high_pages` in the same rebalance call (avoids bindless ping-pong).
+            return moves;
         }
 
         // Step B: promote hot allocations up to high_pages.
@@ -394,12 +432,16 @@ impl Tiering {
             return moves;
         }
         for id in self.promotion_candidates() {
+            if !can_migrate(id) {
+                continue;
+            }
             let host_idx = self.host_page_indices(id);
             for idx in host_idx {
                 if moves.len() >= budget {
                     return moves;
                 }
-                if self.vram.used() >= high_pages && self.evict_pages(1, &mut moves, &|_| true) == 0
+                if self.vram.used() >= high_pages
+                    && self.evict_pages(1, &mut moves, &can_migrate, false) == 0
                 {
                     return moves;
                 }
@@ -487,24 +529,35 @@ impl Tiering {
         self.serial > 0 && a.last_serial == self.serial
     }
 
-    fn is_victim_candidate(&self, a: &Allocation) -> bool {
-        !a.class.is_pinned()
-            && !self.is_protected(a)
-            && a.pages.iter().any(|p| p.pool == PoolId::Vram)
+    fn is_victim_candidate(&self, a: &Allocation, allow_protected: bool) -> bool {
+        if a.class.is_pinned() || !a.pages.iter().any(|p| p.pool == PoolId::Vram) {
+            return false;
+        }
+        if self.is_protected(a) {
+            // Only read-only sampled textures may be force-evicted while touched
+            // in the current submit; active STORAGE / RT / geometry resources stay in VRAM.
+            allow_protected && matches!(a.class, ResourceClass::Texture)
+        } else {
+            true
+        }
     }
 
     fn evictable_vram_pages(&self, can_evict: &impl Fn(AllocId) -> bool) -> u64 {
         self.table
             .iter()
-            .filter(|(id, a)| self.is_victim_candidate(a) && can_evict(*id))
+            .filter(|(id, a)| self.is_victim_candidate(a, false) && can_evict(*id))
             .map(|(_, a)| a.pages.iter().filter(|p| p.pool == PoolId::Vram).count() as u64)
             .sum()
     }
 
-    fn pick_victim(&self, can_evict: &impl Fn(AllocId) -> bool) -> Option<AllocId> {
+    fn pick_victim(
+        &self,
+        can_evict: &impl Fn(AllocId) -> bool,
+        allow_protected: bool,
+    ) -> Option<AllocId> {
         self.table
             .iter()
-            .filter(|(id, a)| self.is_victim_candidate(a) && can_evict(*id))
+            .filter(|(id, a)| self.is_victim_candidate(a, allow_protected) && can_evict(*id))
             .min_by_key(|(id, a)| {
                 (
                     a.class.eviction_rank(),
@@ -523,10 +576,11 @@ impl Tiering {
         want: u64,
         moves: &mut Vec<Move>,
         can_evict: &impl Fn(AllocId) -> bool,
+        allow_protected: bool,
     ) -> u64 {
         let mut done = 0;
         while done < want {
-            let Some(victim) = self.pick_victim(can_evict) else {
+            let Some(victim) = self.pick_victim(can_evict, allow_protected) else {
                 break;
             };
             let indices: Vec<usize> = match self.table.get(victim) {

@@ -1338,13 +1338,11 @@ impl SparseEngine {
                 return;
             }
             let want_pages = deficit_bytes.div_ceil(PAGE_SIZE);
-            let raw = st.tiering.evict_vram_pages(want_pages);
-            if raw.is_empty() {
-                return;
-            }
-            let (runnable, deferred) = {
-                let g = self.submit_gate.lock();
-                partition_migratable_moves(raw, |id| match st.resources.get(&id) {
+            let st = &mut *st;
+            let resources = &st.resources;
+            let g = self.submit_gate.lock();
+            st.tiering
+                .evict_vram_pages_with_filter(want_pages, |id| match resources.get(&id) {
                     Some(sr) => match sr.kind {
                         SparseKind::Buffer { .. } => true,
                         SparseKind::Image2D { handle, .. } => {
@@ -1353,11 +1351,6 @@ impl SparseEngine {
                     },
                     None => false,
                 })
-            };
-            if !deferred.is_empty() {
-                let _ = st.tiering.revert_moves(&deferred);
-            }
-            runnable
         };
         if moves.is_empty() {
             return;
@@ -2573,27 +2566,23 @@ impl SparseEngine {
                     .lock()
                     .available(REBALANCE_BUDGET, Instant::now())
             };
-            let raw = if budget > 0 {
-                st.tiering.rebalance(budget)
+            if budget > 0 {
+                let st = &mut *st;
+                let resources = &st.resources;
+                let g = self.submit_gate.lock();
+                st.tiering
+                    .rebalance_with_filter(budget, |id| match resources.get(&id) {
+                        Some(sr) => match sr.kind {
+                            SparseKind::Buffer { .. } => true,
+                            SparseKind::Image2D { handle, .. } => {
+                                g.is_image_migratable(handle, self.migrator.transfer_family)
+                            }
+                        },
+                        None => false,
+                    })
             } else {
                 Vec::new()
-            };
-            let (runnable, deferred) = {
-                let g = self.submit_gate.lock();
-                partition_migratable_moves(raw, |id| match st.resources.get(&id) {
-                    Some(sr) => match sr.kind {
-                        SparseKind::Buffer { .. } => true,
-                        SparseKind::Image2D { handle, .. } => {
-                            g.is_image_migratable(handle, self.migrator.transfer_family)
-                        }
-                    },
-                    None => false,
-                })
-            };
-            if !deferred.is_empty() {
-                let _ = st.tiering.revert_moves(&deferred);
             }
-            runnable
         };
 
         let (last_m, executed) = match self.execute_moves_pipelined(&moves) {

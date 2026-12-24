@@ -254,9 +254,27 @@ impl Tracker {
             .is_some_and(|m| m.announced)
     }
 
-    fn strengthen(&self, memory: u64, class: ResourceClass) {
-        if let Some(m) = self.memories.lock().get_mut(&memory) {
-            m.class = Some(stronger(m.class, class));
+    fn strengthen(&self, memory: u64, class: ResourceClass) -> Option<ResourceClass> {
+        let mut memories = self.memories.lock();
+        let m = memories.get_mut(&memory)?;
+        let next = stronger(m.class, class);
+        if m.class == Some(next) {
+            return None;
+        }
+        m.class = Some(next);
+        Some(next)
+    }
+
+    /// Maps a [`ResourceClass`] to a `VK_EXT_memory_priority` residency priority
+    /// in `[0.0, 1.0]` so the GPU driver keeps critical RT / Render Target
+    /// heaps locked in VRAM and pages cold sampled textures first.
+    #[must_use]
+    pub const fn memory_priority_for_class(class: ResourceClass) -> f32 {
+        match class {
+            ResourceClass::Pinned | ResourceClass::RenderTarget => 1.0,
+            ResourceClass::GeometryBuffer => 0.8,
+            ResourceClass::Texture => 0.3,
+            ResourceClass::Staging => 0.0,
         }
     }
 
@@ -280,17 +298,16 @@ impl Tracker {
         self.buffers.write().remove(&buffer);
     }
 
-    /// Records the memory a buffer is bound to.
-    pub fn bind_buffer(&self, buffer: u64, memory: u64) {
+    /// Records the memory a buffer is bound to, returning the new effective
+    /// `ResourceClass` of `memory` when it changes (for `VK_EXT_memory_priority`).
+    pub fn bind_buffer(&self, buffer: u64, memory: u64) -> Option<ResourceClass> {
         let class = {
             let buffers = self.buffers.read();
-            let Some(r) = buffers.get(&buffer) else {
-                return;
-            };
+            let r = buffers.get(&buffer)?;
             r.memory.store(memory, Ordering::Relaxed);
             effective_class(r)
         };
-        self.strengthen(memory, class);
+        self.strengthen(memory, class)
     }
 
     /// Pins a buffer (its device address was taken): raw pointers are unobservable.
@@ -325,15 +342,16 @@ impl Tracker {
         self.images.write().remove(&image);
     }
 
-    /// Records the memory an image is bound to.
-    pub fn bind_image(&self, image: u64, memory: u64) {
+    /// Records the memory an image is bound to, returning the new effective
+    /// `ResourceClass` of `memory` when it changes (for `VK_EXT_memory_priority`).
+    pub fn bind_image(&self, image: u64, memory: u64) -> Option<ResourceClass> {
         let class = {
             let images = self.images.read();
-            let Some(r) = images.get(&image) else { return };
+            let r = images.get(&image)?;
             r.memory.store(memory, Ordering::Relaxed);
             effective_class(r)
         };
-        self.strengthen(memory, class);
+        self.strengthen(memory, class)
     }
 
     // ---- views, framebuffers -------------------------------------------------
@@ -1111,5 +1129,41 @@ mod tests {
         t.cmd_ref(71, Ref::Buffer(20));
         let access2 = t.submit(&[71]);
         assert_eq!(access2.memories[0].class, ResourceClass::Pinned);
+    }
+
+    #[test]
+    fn bind_returns_class_on_change_and_orders_memory_priorities() {
+        let t = Tracker::default();
+        t.on_allocate(100, 65_536, false);
+        t.create_image(1, ash::vk::ImageUsageFlags::SAMPLED.as_raw(), false);
+        t.create_image(2, ash::vk::ImageUsageFlags::SAMPLED.as_raw(), false);
+        t.create_image(
+            3,
+            ash::vk::ImageUsageFlags::COLOR_ATTACHMENT.as_raw(),
+            false,
+        );
+
+        assert_eq!(t.bind_image(1, 100), Some(ResourceClass::Texture));
+        // Same class does not re-trigger priority update.
+        assert_eq!(t.bind_image(2, 100), None);
+        // Stronger class upgrades and triggers priority update.
+        assert_eq!(t.bind_image(3, 100), Some(ResourceClass::RenderTarget));
+
+        assert!(
+            Tracker::memory_priority_for_class(ResourceClass::Pinned)
+                >= Tracker::memory_priority_for_class(ResourceClass::RenderTarget)
+        );
+        assert!(
+            Tracker::memory_priority_for_class(ResourceClass::RenderTarget)
+                > Tracker::memory_priority_for_class(ResourceClass::GeometryBuffer)
+        );
+        assert!(
+            Tracker::memory_priority_for_class(ResourceClass::GeometryBuffer)
+                > Tracker::memory_priority_for_class(ResourceClass::Texture)
+        );
+        assert!(
+            Tracker::memory_priority_for_class(ResourceClass::Texture)
+                > Tracker::memory_priority_for_class(ResourceClass::Staging)
+        );
     }
 }

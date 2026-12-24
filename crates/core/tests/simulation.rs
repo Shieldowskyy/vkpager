@@ -323,3 +323,113 @@ fn allocate_with_filter_skips_blocked_victims_and_spills_to_host() {
         .all(|p| p.pool == PoolId::Host));
     t.check_invariants().unwrap();
 }
+
+#[test]
+fn rebalance_and_evict_with_filter_avoid_head_of_line_blocking() {
+    let mut t = manager(16, 16);
+    t.set_watermarks(50, 75);
+    let (blocked_cold, _) = t.allocate(8 * PAGE, ResourceClass::Texture).unwrap();
+    let (allowed_next, _) = t.allocate(8 * PAGE, ResourceClass::Texture).unwrap();
+
+    // Above high watermark (16 > 12): `blocked_cold` is oldest, but must be
+    // skipped so `rebalance_with_filter` still evicts `allowed_next`.
+    let moves = t.rebalance_with_filter(8, |id| id != blocked_cold);
+    assert_eq!(moves.len(), 8);
+    assert!(moves.iter().all(|m| m.alloc == allowed_next));
+    assert!(t
+        .allocation(blocked_cold)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Vram));
+    assert!(t
+        .allocation(allowed_next)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Host));
+    t.check_invariants().unwrap();
+
+    // Also verify `evict_vram_pages_with_filter` skips blocked oldest victims.
+    let mut t2 = manager(16, 16);
+    let (blocked, _) = t2.allocate(8 * PAGE, ResourceClass::Texture).unwrap();
+    let (allowed, _) = t2.allocate(8 * PAGE, ResourceClass::Texture).unwrap();
+    let ev = t2.evict_vram_pages_with_filter(8, |id| id != blocked);
+    assert_eq!(ev.len(), 8);
+    assert!(ev.iter().all(|m| m.alloc == allowed));
+    assert!(t2
+        .allocation(blocked)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Vram));
+    t2.check_invariants().unwrap();
+}
+
+#[test]
+fn over_budget_rebalance_and_evict_drain_bindless_protected_textures() {
+    let mut t = manager(20, 20);
+    t.set_watermarks(50, 75);
+    let (pinned, _) = t.allocate(4 * PAGE, ResourceClass::RenderTarget).unwrap();
+    let (storage, _) = t.allocate(4 * PAGE, ResourceClass::GeometryBuffer).unwrap();
+    let (tex1, _) = t.allocate(6 * PAGE, ResourceClass::Texture).unwrap();
+    let (tex2, _) = t.allocate(6 * PAGE, ResourceClass::Texture).unwrap();
+
+    // Simulate bindless descriptor table touching every resource in the current submit.
+    t.begin_submit(1).unwrap();
+    t.touch(pinned).unwrap();
+    t.touch(storage).unwrap();
+    t.touch(tex1).unwrap();
+    t.touch(tex2).unwrap();
+
+    // Shrink limit so VRAM (20) exceeds high watermark (6) and target low is 4.
+    // Only protected `Texture` pages (12) may be evicted; `pinned` (4) and active
+    // `GeometryBuffer` / STORAGE (4) remain in VRAM.
+    t.set_limits(8, 20);
+    let moves = t.rebalance_with_filter(20, |_| true);
+    assert_eq!(moves.len(), 12);
+    assert_eq!(t.stats().vram_used, 8);
+    assert!(t
+        .allocation(pinned)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Vram));
+    assert!(t
+        .allocation(storage)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Vram));
+    assert!(t
+        .allocation(tex1)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Host));
+    assert!(t
+        .allocation(tex2)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Host));
+    t.check_invariants().unwrap();
+
+    // Also verify `evict_vram_pages_with_filter` drains protected non-pinned textures.
+    let mut t2 = manager(16, 16);
+    let (p2, _) = t2.allocate(4 * PAGE, ResourceClass::RenderTarget).unwrap();
+    let (x2, _) = t2.allocate(8 * PAGE, ResourceClass::Texture).unwrap();
+    t2.begin_submit(1).unwrap();
+    t2.touch(p2).unwrap();
+    t2.touch(x2).unwrap();
+    let ev = t2.evict_vram_pages_with_filter(8, |_| true);
+    assert_eq!(ev.len(), 8);
+    assert!(ev.iter().all(|m| m.alloc == x2));
+    assert!(t2
+        .allocation(p2)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Vram));
+    t2.check_invariants().unwrap();
+}

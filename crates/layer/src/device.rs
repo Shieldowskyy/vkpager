@@ -194,6 +194,11 @@ unsafe fn try_create(
         } else {
             "pass-through"
         };
+        if tier.is_some() && next.set_device_memory_priority.is_some() {
+            log::info!(
+                "hardware VRAM priority steering active (VK_EXT_pageable_device_local_memory)"
+            );
+        }
         registry::insert_device(
             device_key,
             DeviceData {

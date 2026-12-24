@@ -433,6 +433,27 @@ pub unsafe extern "system" fn destroy_buffer(
     t.add_time(start.elapsed());
 }
 
+/// Steers hardware VRAM residency via `VK_EXT_pageable_device_local_memory` /
+/// `VK_EXT_memory_priority` whenever a real `VkDeviceMemory` gains a stronger
+/// resource class.
+fn apply_memory_priority(
+    device: vk::Device,
+    d: &DeviceData,
+    memory: vk::DeviceMemory,
+    class: vkpager_core::ResourceClass,
+) {
+    let raw = memory.as_raw();
+    if raw == 0 || crate::sparse::resource::is_vmem(raw) {
+        return;
+    }
+    if let Some(set_prio) = d.next.set_device_memory_priority {
+        let prio = crate::tracker::Tracker::memory_priority_for_class(class);
+        // SAFETY: `device` and `memory` are valid real Vulkan handles and
+        // `set_prio` was resolved from the next layer on this device.
+        unsafe { set_prio(device, memory, prio) };
+    }
+}
+
 /// Hook for `vkBindBufferMemory` (handles sparse buffers and virtual handles).
 ///
 /// # Safety
@@ -465,7 +486,9 @@ pub unsafe extern "system" fn bind_buffer_memory(
     let start = Instant::now();
     guard((), || {
         if res == OK {
-            t.tracker.bind_buffer(buffer.as_raw(), memory.as_raw());
+            if let Some(class) = t.tracker.bind_buffer(buffer.as_raw(), memory.as_raw()) {
+                apply_memory_priority(device, &d, memory, class);
+            }
         }
     });
     t.add_time(start.elapsed());
@@ -549,7 +572,9 @@ unsafe fn bind_buffers2(
     guard((), || {
         if res == OK {
             for i in entries {
-                t.tracker.bind_buffer(i.buffer.as_raw(), i.memory.as_raw());
+                if let Some(class) = t.tracker.bind_buffer(i.buffer.as_raw(), i.memory.as_raw()) {
+                    apply_memory_priority(device, d, i.memory, class);
+                }
             }
         }
     });
@@ -724,7 +749,9 @@ pub unsafe extern "system" fn bind_image_memory(
     let start = Instant::now();
     guard((), || {
         if res == OK {
-            t.tracker.bind_image(image.as_raw(), memory.as_raw());
+            if let Some(class) = t.tracker.bind_image(image.as_raw(), memory.as_raw()) {
+                apply_memory_priority(device, &d, memory, class);
+            }
         }
     });
     t.add_time(start.elapsed());
@@ -810,7 +837,9 @@ unsafe fn bind_images2(
         if res == OK {
             for i in entries {
                 if i.memory.as_raw() != 0 {
-                    t.tracker.bind_image(i.image.as_raw(), i.memory.as_raw());
+                    if let Some(class) = t.tracker.bind_image(i.image.as_raw(), i.memory.as_raw()) {
+                        apply_memory_priority(device, d, i.memory, class);
+                    }
                 }
             }
         }
