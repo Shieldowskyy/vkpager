@@ -21,6 +21,7 @@ warning and the default is used: a typo must never break an application.
 | `VKPAGER_DENY_APPS` | unset | Comma-separated case-insensitive wildcard deny-list (takes precedence over allow-list). Built-in compositor guard bypasses compositors by default when no allow-list is set. |
 | `VKPAGER_WATCHDOG_MS` | `2000` | Timeout in ms (min `10`) for migration timeline waits; on timeout or `VK_ERROR_DEVICE_LOST`, further sparse migrations are disabled. |
 | `VKPAGER_MIGRATE_MBPS` | `2048` | Steady-state migration bandwidth cap in MiB/s (`0` = unlimited). Emergency evictions above `VKPAGER_HIGH_WATERMARK` bypass pacing. |
+| `VKPAGER_HUD` | `off` | Built-in Vulkan WSI swapchain overlay rendered before `vkQueuePresentKHR`: `off`/`0`, `1`/`on`/`top-right` (default corner, avoids MangoHud's `top-left`), `top-left`, `bottom-right`, `bottom-left`, `compact` (single-line bar; also `compact-tl`, `compact-br`, `compact-bl`). |
 | `VKPAGER_TRACE` | unset | File that receives the per-submit access trace (format in `core/src/trace.rs`). Only in `tier` / `sparse` mode. Additional tiered `VkDevice`s in the same process write to `<path>.1`, `<path>.2`, etc. |
 | `VKPAGER_LOG` | `warn` (`info` via `vkpager` launcher) | Case-insensitive stderr log level: `off`, `error`, `warn`, `info`, `debug`, `trace`. |
 | `VKPAGER_LAYER_LIB` | unset | Optional explicit path to `libvkpager_layer.so` used by the `vkpager` launcher CLI (overridden by `--layer-lib`). |
@@ -37,7 +38,8 @@ and `info` console logging):
 
 ```bash
 vkpager ./game --fullscreen
-vkpager --report-vram-mb auto ./game
+vkpager --hud ./game
+vkpager --hud compact --report-vram-mb auto ./game
 vkpager --report-vram-mb 16384 --host-fraction 0.40 ./game
 ```
 

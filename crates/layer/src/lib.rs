@@ -20,6 +20,7 @@ mod device;
 mod error;
 mod ffi;
 mod guard;
+pub(crate) mod hud;
 mod instance;
 mod logging;
 mod memory;

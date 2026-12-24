@@ -365,6 +365,18 @@ pub fn instance_device_hook(name: &[u8]) -> vk::PFN_vkVoidFunction {
 
 /// Returns our hook for a device-level function, if it should be hooked.
 pub fn device_hook(name: &[u8], data: &DeviceData) -> vk::PFN_vkVoidFunction {
+    match name {
+        b"vkGetDeviceQueue" if data.sparse.is_some() || data.hud.is_some() => {
+            return void_fn!(get_device_queue);
+        }
+        b"vkGetDeviceQueue2"
+            if (data.sparse.is_some() || data.hud.is_some())
+                && data.next.get_device_queue2.is_some() =>
+        {
+            return void_fn!(get_device_queue2);
+        }
+        _ => {}
+    }
     data.tier.as_ref()?;
     match name {
         b"vkAllocateMemory" => void_fn!(allocate_memory),
@@ -773,11 +785,14 @@ pub unsafe extern "system" fn get_device_queue(
     // SAFETY: forwarding application arguments unchanged.
     unsafe { (data.fp.get_device_queue)(device, queue_family_index, queue_index, p_queue) };
     if !p_queue.is_null() {
-        if let Some(sparse) = &data.sparse {
-            // SAFETY: driver just wrote `*p_queue`.
-            let q = unsafe { *p_queue };
-            if q != vk::Queue::null() {
+        // SAFETY: driver just wrote `*p_queue`.
+        let q = unsafe { *p_queue };
+        if q != vk::Queue::null() {
+            if let Some(sparse) = &data.sparse {
                 guard((), || sparse.register_app_queue(q, queue_family_index));
+            }
+            if let Some(hud) = &data.hud {
+                guard((), || hud.register_queue(q, queue_family_index));
             }
         }
     }
@@ -821,11 +836,14 @@ pub unsafe extern "system" fn get_device_queue2(
     // SAFETY: forwarding application arguments unchanged.
     unsafe { next(device, info, p_queue) };
     if !info.is_null() && !p_queue.is_null() {
-        if let Some(sparse) = &data.sparse {
-            // SAFETY: `info` is valid and driver just wrote `*p_queue`.
-            let (family, q) = unsafe { ((*info).queue_family_index, *p_queue) };
-            if q != vk::Queue::null() {
+        // SAFETY: `info` is valid and driver just wrote `*p_queue`.
+        let (family, q) = unsafe { ((*info).queue_family_index, *p_queue) };
+        if q != vk::Queue::null() {
+            if let Some(sparse) = &data.sparse {
                 guard((), || sparse.register_app_queue(q, family));
+            }
+            if let Some(hud) = &data.hud {
+                guard((), || hud.register_queue(q, family));
             }
         }
     }

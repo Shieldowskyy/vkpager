@@ -147,9 +147,29 @@ unsafe fn try_create(
                 t.set_budget_prober(p);
             }
         }
+        let cfg = crate::config::get();
         let track_next = crate::track::NextTable::resolve(next_gdpa, handle);
+        let swapchain_next = crate::hud::SwapchainNextFns::resolve(next_gdpa, handle);
+        let reported_vram = if tier.is_some() {
+            crate::instance::compute_reported_vram_bytes(cfg, &instance, physical_device)
+        } else {
+            None
+        };
+        let hud = if cfg.hud.is_enabled() && crate::memory::is_app_allowed(cfg, &instance) {
+            crate::hud::HudEngine::new(
+                cfg.hud,
+                &instance,
+                physical_device,
+                handle,
+                fp.clone(),
+                &swapchain_next,
+                reported_vram,
+            )
+        } else {
+            None
+        };
         let trace_file = if tier.is_some() {
-            crate::config::get().trace_path.as_deref().map(|p| {
+            cfg.trace_path.as_deref().map(|p| {
                 let seq = TRACE_SEQ.fetch_add(1, Ordering::Relaxed);
                 if seq == 0 {
                     p.to_owned()
@@ -179,6 +199,8 @@ unsafe fn try_create(
                 track_next,
                 tier,
                 sparse,
+                hud,
+                swapchain_next,
                 next,
                 fp,
                 next_get_device_proc_addr: next_gdpa,
@@ -206,6 +228,10 @@ pub unsafe extern "system" fn destroy_device(
             if let (Some(track), Some(tier)) = (&data.track, &data.tier) {
                 track.flush();
                 log::info!("{}", track.summary(tier));
+            }
+            if let Some(hud) = &data.hud {
+                // SAFETY: called once before forwarding destroy_device to the driver.
+                unsafe { hud.shutdown() };
             }
             if let Some(sparse) = &data.sparse {
                 // SAFETY: called once before forwarding destroy_device to the driver.

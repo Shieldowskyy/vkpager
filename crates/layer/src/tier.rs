@@ -633,6 +633,7 @@ mod tests {
             watchdog_ms: 2000,
             migrate_mbps: 2048,
             report_vram: crate::config::ReportVram::Off,
+            hud: crate::config::HudMode::Off,
             trace_path: None,
         }
     }

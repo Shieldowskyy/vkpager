@@ -42,6 +42,38 @@ pub enum ReportVram {
     FixedMb(u64),
 }
 
+/// Corner placement for the in-game statistics overlay (`VKPAGER_HUD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudCorner {
+    /// Top-right corner (default; avoids colliding with MangoHud's top-left).
+    TopRight,
+    /// Top-left corner.
+    TopLeft,
+    /// Bottom-right corner.
+    BottomRight,
+    /// Bottom-left corner.
+    BottomLeft,
+}
+
+/// On-screen Vulkan swapchain HUD mode (`VKPAGER_HUD`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HudMode {
+    /// HUD disabled (default).
+    Off,
+    /// Full card with VRAM/RAM bars, live PCIe speed, and activity sparkline.
+    Full(HudCorner),
+    /// Single-row compact bar.
+    Compact(HudCorner),
+}
+
+impl HudMode {
+    /// Whether the on-screen HUD is enabled.
+    #[must_use]
+    pub fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 /// Parsed configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayerConfig {
@@ -74,6 +106,8 @@ pub struct LayerConfig {
     pub migrate_mbps: u64,
     /// Virtual VRAM size reported to applications (`VKPAGER_REPORT_VRAM_MB`).
     pub report_vram: ReportVram,
+    /// In-game Vulkan overlay configuration (`VKPAGER_HUD`).
+    pub hud: HudMode,
     /// File that receives the per-submit access trace (`VKPAGER_TRACE`).
     pub trace_path: Option<String>,
 }
@@ -95,6 +129,7 @@ impl Default for LayerConfig {
             watchdog_ms: 2000,
             migrate_mbps: 2048,
             report_vram: ReportVram::Off,
+            hud: HudMode::Off,
             trace_path: None,
         }
     }
@@ -118,6 +153,46 @@ fn percentage(value: Option<String>, name: &str, default: u8) -> u8 {
         _ => {
             log::warn!("ignoring invalid {name}={raw:?}; using {default}");
             default
+        }
+    }
+}
+
+fn parse_corner(s: &str) -> Option<HudCorner> {
+    Some(match s {
+        "top-right" | "topright" | "tr" => HudCorner::TopRight,
+        "top-left" | "topleft" | "tl" => HudCorner::TopLeft,
+        "bottom-right" | "bottomright" | "br" => HudCorner::BottomRight,
+        "bottom-left" | "bottomleft" | "bl" => HudCorner::BottomLeft,
+        _ => return None,
+    })
+}
+
+fn parse_hud(raw: Option<String>, disabled: bool) -> HudMode {
+    if disabled {
+        return HudMode::Off;
+    }
+    let Some(raw) = raw else {
+        return HudMode::Off;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "0" | "off" | "false" | "none" => HudMode::Off,
+        "1" | "on" | "true" | "full" => HudMode::Full(HudCorner::TopRight),
+        "compact" => HudMode::Compact(HudCorner::TopRight),
+        s => {
+            if let Some(c) = parse_corner(s) {
+                return HudMode::Full(c);
+            }
+            if let Some(rest) = s
+                .strip_prefix("compact:")
+                .or_else(|| s.strip_prefix("compact-"))
+            {
+                if let Some(c) = parse_corner(rest) {
+                    return HudMode::Compact(c);
+                }
+            }
+            log::warn!("ignoring invalid VKPAGER_HUD={raw:?}; using off");
+            HudMode::Off
         }
     }
 }
@@ -256,6 +331,7 @@ impl LayerConfig {
             watchdog_ms,
             migrate_mbps,
             report_vram,
+            hud: parse_hud(get("VKPAGER_HUD"), disabled),
             trace_path: get("VKPAGER_TRACE").filter(|p| !p.is_empty()),
         }
     }
@@ -300,6 +376,7 @@ mod tests {
             ("VKPAGER_WATCHDOG_MS", "500"),
             ("VKPAGER_MIGRATE_MBPS", "4096"),
             ("VKPAGER_REPORT_VRAM_MB", "16384"),
+            ("VKPAGER_HUD", "compact-tl"),
         ]);
         assert!(!c.disabled);
         assert_eq!(c.mode, Mode::Sparse);
@@ -316,6 +393,8 @@ mod tests {
         assert_eq!(c.watchdog_ms, 500);
         assert_eq!(c.migrate_mbps, 4096);
         assert_eq!(c.report_vram, ReportVram::FixedMb(16384));
+        assert_eq!(c.hud, HudMode::Compact(HudCorner::TopLeft));
+        assert!(c.hud.is_enabled());
     }
 
     #[test]

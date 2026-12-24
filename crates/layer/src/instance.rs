@@ -194,6 +194,24 @@ pub fn apply_reported_vram(
     Some((idx, real_bytes, target_bytes))
 }
 
+/// Computes the advertised virtual VRAM size in bytes for `pd`, if active.
+pub fn compute_reported_vram_bytes(
+    cfg: &config::LayerConfig,
+    inst: &InstanceData,
+    pd: vk::PhysicalDevice,
+) -> Option<u64> {
+    if !cfg.mode.uses_tiering()
+        || cfg.report_vram == ReportVram::Off
+        || !crate::memory::is_app_allowed(cfg, inst)
+    {
+        return None;
+    }
+    // SAFETY: valid instance and physical device.
+    let mut props = unsafe { inst.instance.get_physical_device_memory_properties(pd) };
+    apply_reported_vram(cfg, &mut props, None, platform::total_ram_bytes())
+        .map(|(_, _, target)| target)
+}
+
 unsafe fn find_budget_ptr(
     mut p: *mut c_void,
 ) -> *mut vk::PhysicalDeviceMemoryBudgetPropertiesEXT<'static> {

@@ -51,6 +51,11 @@ pub struct DeviceData {
     pub tier: Option<crate::tier::Tier>,
     /// Sparse migration engine; present when `VKPAGER_MODE=sparse` and supported.
     pub sparse: Option<std::sync::Arc<crate::sparse::SparseEngine>>,
+    /// In-game WSI swapchain overlay; present when `VKPAGER_HUD` is enabled.
+    pub hud: Option<crate::hud::HudEngine>,
+    /// Next-layer `VK_KHR_swapchain` entry points (always populated so WSI hooks
+    /// resolved via `vkGetInstanceProcAddr` forward cleanly when `hud` is `None`).
+    pub swapchain_next: crate::hud::SwapchainNextFns,
     /// Resource/usage tracking; present exactly when `tier` is.
     pub track: Option<crate::track::Track>,
     /// Next-layer entry points for tracking hooks (always populated so

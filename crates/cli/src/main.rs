@@ -25,6 +25,7 @@ struct Options {
     vram_fraction: Option<String>,
     host_fraction: Option<String>,
     migrate_mbps: Option<String>,
+    hud: Option<String>,
     log: Option<String>,
     quiet: bool,
     layer_lib: Option<PathBuf>,
@@ -55,6 +56,8 @@ Options:
   --vram-fraction <0.0..1.0> Fraction of VRAM used before spilling to RAM
   --host-fraction <0.0..1.0> Fraction of system RAM used as the spill pool
   --migrate-mbps <MB/s>      Steady-state migration bandwidth cap (0 = unlimited)
+  --hud [top-right|top-left|bottom-right|bottom-left|compact|off]
+                             Show live in-game VRAM/RAM overlay (default: top-right)
   --log <off|error|warn|info|debug|trace>
                              Layer console log verbosity (default: info)
   -q, --quiet                Suppress launcher banner and default layer log to warn
@@ -65,17 +68,16 @@ Options:
 
 Examples:
   vkpager ./game --fullscreen
-  vkpager --report-vram-mb auto ./game
+  vkpager --hud --report-vram-mb auto ./game
   vkpager --report-vram-mb 16384 --vram-limit-mb 6144 ./game
-  Steam Launch Options: /path/to/vkpager --report-vram-mb auto %command%
+  Steam Launch Options: $HOME/.local/bin/vkpager --hud --report-vram-mb auto %command%
 "
 }
 
-fn take_value(
-    flag: &str,
-    inline: Option<&str>,
-    iter: &mut std::slice::Iter<'_, String>,
-) -> Result<String, String> {
+fn take_value<'a, I>(flag: &str, inline: Option<&str>, iter: &mut I) -> Result<String, String>
+where
+    I: Iterator<Item = &'a String>,
+{
     if let Some(val) = inline {
         if val.is_empty() {
             return Err(format!("option `{flag}` requires a non-empty value"));
@@ -88,9 +90,44 @@ fn take_value(
     }
 }
 
+fn is_hud_keyword(val: &str) -> bool {
+    let s = val.trim().to_ascii_lowercase();
+    matches!(
+        s.as_str(),
+        "0" | "1"
+            | "on"
+            | "off"
+            | "true"
+            | "false"
+            | "none"
+            | "full"
+            | "compact"
+            | "top-right"
+            | "topright"
+            | "tr"
+            | "top-left"
+            | "topleft"
+            | "tl"
+            | "bottom-right"
+            | "bottomright"
+            | "br"
+            | "bottom-left"
+            | "bottomleft"
+            | "bl"
+            | "compact:top-right"
+            | "compact-tr"
+            | "compact:top-left"
+            | "compact-tl"
+            | "compact:bottom-right"
+            | "compact-br"
+            | "compact:bottom-left"
+            | "compact-bl"
+    )
+}
+
 fn parse_args(args: &[String]) -> Result<Action, String> {
     let mut opts = Options::default();
-    let mut iter = args.iter();
+    let mut iter = args.iter().peekable();
 
     while let Some(arg) = iter.next() {
         if arg == "--" {
@@ -142,6 +179,20 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
             }
             "--migrate-mbps" => {
                 opts.migrate_mbps = Some(take_value(flag, inline, &mut iter)?);
+            }
+            "--hud" => {
+                if let Some(val) = inline {
+                    if val.is_empty() {
+                        return Err("option `--hud` requires a non-empty value".to_owned());
+                    }
+                    opts.hud = Some(val.to_owned());
+                } else if iter.peek().is_some_and(|next| is_hud_keyword(next)) {
+                    if let Some(val) = iter.next() {
+                        opts.hud = Some(val.clone());
+                    }
+                } else {
+                    opts.hud = Some("top-right".to_owned());
+                }
             }
             "--log" => opts.log = Some(take_value(flag, inline, &mut iter)?),
             "--layer-lib" => {
@@ -408,6 +459,9 @@ fn run(opts: Options) -> Result<ExitCode, String> {
     if let Some(v) = &opts.migrate_mbps {
         cmd.env("VKPAGER_MIGRATE_MBPS", v);
     }
+    if let Some(v) = &opts.hud {
+        cmd.env("VKPAGER_HUD", v);
+    }
 
     // Expose manifest and library directories inside Steam Linux Runtime / Proton sandboxes.
     let in_steam_container = env::var_os("STEAM_COMPAT_DATA_PATH").is_some()
@@ -515,10 +569,25 @@ mod tests {
         assert_eq!(opts.report_vram_mb.as_deref(), Some("16384"));
         assert_eq!(opts.vram_limit_mb.as_deref(), Some("6144"));
         assert_eq!(opts.log.as_deref(), Some("debug"));
+        assert_eq!(opts.hud, None);
         assert_eq!(
             opts.command,
             s(&["./game", "--fullscreen", "--mode", "ultra"])
         );
+
+        // Bare `--hud` followed directly by a game path does not swallow `./game`.
+        let Action::Run(hud_bare) = parse_args(&s(&["--hud", "./game"])).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(hud_bare.hud.as_deref(), Some("top-right"));
+        assert_eq!(hud_bare.command, s(&["./game"]));
+
+        // `--hud compact` consumes the HUD keyword and leaves `./game` intact.
+        let Action::Run(hud_kw) = parse_args(&s(&["--hud", "compact", "./game"])).unwrap() else {
+            panic!("expected Run");
+        };
+        assert_eq!(hud_kw.hud.as_deref(), Some("compact"));
+        assert_eq!(hud_kw.command, s(&["./game"]));
     }
 
     #[test]

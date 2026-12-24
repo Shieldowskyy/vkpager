@@ -176,6 +176,10 @@ jobs:
             \`\`\`bash
             \$HOME/.local/bin/vkpager %command%
             \`\`\`
+          - **With live in-game HUD overlay (VRAM / RAM offload / PCIe / FPS):**
+            \`\`\`bash
+            \$HOME/.local/bin/vkpager --hud %command%
+            \`\`\`
           - **Bypass minimum-VRAM startup checks / unlock Ultra textures:**
             \`\`\`bash
             \$HOME/.local/bin/vkpager --report-vram-mb auto %command%

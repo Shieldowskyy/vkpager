@@ -159,17 +159,20 @@ fn gpu_tests() -> Result<(), String> {
     }
     println!("gpu-tests ok (deny-list bypass)");
 
-    // M8: DXVK/VKD3D-Proton API patterns, multiple devices per process, multi-GPU UMA pass-through.
+    // M8: DXVK/VKD3D-Proton API patterns, multiple devices per process, multi-GPU UMA pass-through, and WSI HUD.
     let compat_trace = dir.join("compat.trace");
     let compat_trace_1 = dir.join("compat.trace.1");
+    let compat_trace_2 = dir.join("compat.trace.2");
     let _ = std::fs::remove_file(&compat_trace);
     let _ = std::fs::remove_file(&compat_trace_1);
+    let _ = std::fs::remove_file(&compat_trace_2);
     let compat_out = Command::new(root.join("target/release/vkpager-testapp"))
         .args(["gpu-compat"])
         .env("VK_ADD_IMPLICIT_LAYER_PATH", &dir)
         .env("VKPAGER_ENABLE", "1")
         .env("VKPAGER_MODE", "sparse")
         .env("VKPAGER_VRAM_LIMIT_MB", "48")
+        .env("VKPAGER_HUD", "top-left")
         .env("VKPAGER_TRACE", &compat_trace)
         .env("VKPAGER_LOG", "info")
         .output()
@@ -180,6 +183,7 @@ fn gpu_tests() -> Result<(), String> {
         || !c_stdout.contains("\"verified_ok\":true")
         || !c_stdout.contains("\"multi_device_ok\":true")
         || !c_stdout.contains("\"dxvk_vkd3d_patterns_ok\":true")
+        || !c_stdout.contains("\"hud_swapchain_ok\":true")
     {
         return Err(format!(
             "gpu-compat failed:\nstdout: {c_stdout}\nstderr: {c_stderr}"

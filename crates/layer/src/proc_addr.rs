@@ -98,6 +98,9 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(
             if let Some(f) = crate::track::instance_device_hook(cname.to_bytes()) {
                 return Some(f);
             }
+            if let Some(f) = crate::hud::instance_device_hook(cname.to_bytes()) {
+                return Some(f);
+            }
         }
         downstream
     })
@@ -130,6 +133,9 @@ pub unsafe extern "system" fn vkGetDeviceProcAddr(
             return Some(f);
         }
         if let Some(f) = crate::track::device_hook(cname.to_bytes(), &data) {
+            return Some(f);
+        }
+        if let Some(f) = crate::hud::device_hook(cname.to_bytes(), &data) {
             return Some(f);
         }
         // SAFETY: forwarding to the next layer.
