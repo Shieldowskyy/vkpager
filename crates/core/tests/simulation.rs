@@ -282,3 +282,44 @@ fn compact_vram_drains_upper_slab_into_lower_holes() {
     assert!(!t.is_range_free(PoolId::Vram, 32, 16));
     let _ = (b, c);
 }
+
+#[test]
+fn allocate_with_filter_skips_blocked_victims_and_spills_to_host() {
+    let mut t = manager(16, 16);
+    let (blocked, _) = t.allocate(8 * PAGE, ResourceClass::Texture).unwrap();
+    let (allowed, _) = t.allocate(8 * PAGE, ResourceClass::Texture).unwrap();
+
+    // Blocking `blocked` forces eviction to pick `allowed` even though `blocked` is older.
+    let (c, moves) = t
+        .allocate_with_filter(8 * PAGE, ResourceClass::Texture, |id| id != blocked)
+        .unwrap();
+    assert_eq!(moves.len(), 8);
+    assert!(moves.iter().all(|m| m.alloc == allowed));
+    assert!(t
+        .allocation(blocked)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Vram));
+    assert!(t
+        .allocation(c)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Vram));
+    t.check_invariants().unwrap();
+
+    // When all VRAM victims are blocked, a non-pinned allocation spills to host RAM
+    // with zero evictions instead of returning OutOfMemory.
+    let (d, moves2) = t
+        .allocate_with_filter(8 * PAGE, ResourceClass::Texture, |_| false)
+        .unwrap();
+    assert!(moves2.is_empty());
+    assert!(t
+        .allocation(d)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Host));
+    t.check_invariants().unwrap();
+}

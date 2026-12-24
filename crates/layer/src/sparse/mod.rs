@@ -1176,10 +1176,27 @@ impl SparseEngine {
                     is_storage: false, ..
                 } => ResourceClass::Texture,
             };
-            let (alloc_id, evictions) = match st
-                .tiering
-                .allocate(pages_needed as u64 * PAGE_SIZE, class)
-            {
+            // Filter eviction victims up front for QFOT safety so images owned
+            // by a foreign queue family are skipped (and remaining pages spill
+            // directly to host RAM instead of failing with OOM).
+            let alloc_res = {
+                let st = &mut *st;
+                let resources = &st.resources;
+                let g = self.submit_gate.lock();
+                st.tiering
+                    .allocate_with_filter(pages_needed as u64 * PAGE_SIZE, class, |id| {
+                        match resources.get(&id) {
+                            Some(sr) => match sr.kind {
+                                SparseKind::Buffer { .. } => true,
+                                SparseKind::Image2D { handle, .. } => {
+                                    g.is_image_migratable(handle, self.migrator.transfer_family)
+                                }
+                            },
+                            None => true,
+                        }
+                    })
+            };
+            let (alloc_id, evictions) = match alloc_res {
                 Ok(pair) => pair,
                 Err(e) => {
                     log::warn!("sparse tiering allocate failed ({pages_needed} pages): {e}");
@@ -1198,40 +1215,6 @@ impl SparseEngine {
                     return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
                 }
             };
-
-            // Verify every eviction victim is owned by `transfer_family` (QFOT safety).
-            let qfot_ok = {
-                let g = self.submit_gate.lock();
-                evictions.iter().all(|m| match st.resources.get(&m.alloc) {
-                    Some(sr) => match sr.kind {
-                        SparseKind::Buffer { .. } => true,
-                        SparseKind::Image2D { handle, .. } => {
-                            g.is_image_migratable(handle, self.migrator.transfer_family)
-                        }
-                    },
-                    None => true,
-                })
-            };
-            if !qfot_ok {
-                let _ = st.tiering.free(alloc_id);
-                let _ = st.tiering.revert_moves(&evictions);
-                if let SparseKind::Image2D {
-                    mip_tail_memory: Some(m),
-                    ..
-                } = res.kind
-                {
-                    unsafe {
-                        st.arena
-                            .free_pinned_vram(self.migrator.device, &self.migrator.fp, m);
-                    }
-                    st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_sub(tail_bytes);
-                    st.recompute_limits();
-                }
-                log::warn!(
-                    "deferred sparse bind eviction blocked by foreign queue-family ownership"
-                );
-                return vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
-            }
 
             let pages = match st.tiering.allocation(alloc_id) {
                 Ok(a) => a.pages.clone(),

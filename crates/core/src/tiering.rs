@@ -180,6 +180,18 @@ impl Tiering {
         size: u64,
         class: ResourceClass,
     ) -> Result<(AllocId, Vec<Move>), Error> {
+        self.allocate_with_filter(size, class, |_| true)
+    }
+
+    /// Like [`Self::allocate`], but only considers VRAM victims for which
+    /// `can_evict` returns `true`. Non-pinned allocations spill any remaining
+    /// pages to host RAM if no eligible VRAM victims remain.
+    pub fn allocate_with_filter(
+        &mut self,
+        size: u64,
+        class: ResourceClass,
+        can_evict: impl Fn(AllocId) -> bool,
+    ) -> Result<(AllocId, Vec<Move>), Error> {
         if size == 0 {
             return Err(Error::InvalidSize);
         }
@@ -191,7 +203,7 @@ impl Tiering {
         let mut moves = Vec::new();
         let vram_free = self.vram.free();
         if class.is_pinned() {
-            let movable = self.host.free().min(self.evictable_vram_pages());
+            let movable = self.host.free().min(self.evictable_vram_pages(&can_evict));
             if vram_free + movable < need {
                 return Err(oom);
             }
@@ -199,7 +211,7 @@ impl Tiering {
             return Err(oom);
         }
         if vram_free < need {
-            self.evict_pages(need - vram_free, &mut moves);
+            self.evict_pages(need - vram_free, &mut moves, &can_evict);
         }
         let pages = self.take_pages(count, class.is_pinned()).ok_or(oom)?;
         let id = self.table.insert(Allocation {
@@ -352,7 +364,7 @@ impl Tiering {
     pub fn evict_vram_pages(&mut self, want: u64) -> Vec<Move> {
         let mut moves = Vec::new();
         if want > 0 {
-            self.evict_pages(want, &mut moves);
+            self.evict_pages(want, &mut moves, &|_| true);
         }
         moves
     }
@@ -374,7 +386,7 @@ impl Tiering {
         if self.vram.used() > high_pages {
             let excess = self.vram.used().saturating_sub(low_pages);
             let want = excess.min(budget as u64);
-            self.evict_pages(want, &mut moves);
+            self.evict_pages(want, &mut moves, &|_| true);
         }
 
         // Step B: promote hot allocations up to high_pages.
@@ -387,7 +399,8 @@ impl Tiering {
                 if moves.len() >= budget {
                     return moves;
                 }
-                if self.vram.used() >= high_pages && self.evict_pages(1, &mut moves) == 0 {
+                if self.vram.used() >= high_pages && self.evict_pages(1, &mut moves, &|_| true) == 0
+                {
                     return moves;
                 }
                 match self.move_page(id, idx, PoolId::Vram) {
@@ -480,18 +493,18 @@ impl Tiering {
             && a.pages.iter().any(|p| p.pool == PoolId::Vram)
     }
 
-    fn evictable_vram_pages(&self) -> u64 {
+    fn evictable_vram_pages(&self, can_evict: &impl Fn(AllocId) -> bool) -> u64 {
         self.table
             .iter()
-            .filter(|(_, a)| self.is_victim_candidate(a))
+            .filter(|(id, a)| self.is_victim_candidate(a) && can_evict(*id))
             .map(|(_, a)| a.pages.iter().filter(|p| p.pool == PoolId::Vram).count() as u64)
             .sum()
     }
 
-    fn pick_victim(&self) -> Option<AllocId> {
+    fn pick_victim(&self, can_evict: &impl Fn(AllocId) -> bool) -> Option<AllocId> {
         self.table
             .iter()
-            .filter(|(_, a)| self.is_victim_candidate(a))
+            .filter(|(id, a)| self.is_victim_candidate(a) && can_evict(*id))
             .min_by_key(|(id, a)| {
                 (
                     a.class.eviction_rank(),
@@ -505,10 +518,15 @@ impl Tiering {
     }
 
     /// Moves up to `want` VRAM pages to host; returns how many moved.
-    fn evict_pages(&mut self, want: u64, moves: &mut Vec<Move>) -> u64 {
+    fn evict_pages(
+        &mut self,
+        want: u64,
+        moves: &mut Vec<Move>,
+        can_evict: &impl Fn(AllocId) -> bool,
+    ) -> u64 {
         let mut done = 0;
         while done < want {
-            let Some(victim) = self.pick_victim() else {
+            let Some(victim) = self.pick_victim(can_evict) else {
                 break;
             };
             let indices: Vec<usize> = match self.table.get(victim) {
