@@ -561,7 +561,9 @@ impl SlabArena {
         }
     }
 
-    /// Allocates pinned VRAM for an opaque sparse image mip tail.
+    /// Allocates memory for an opaque sparse image mip tail, preferring VRAM
+    /// and falling back to host RAM if VRAM returns `ERROR_OUT_OF_DEVICE_MEMORY`.
+    /// Returns `(memory, in_vram)`.
     ///
     /// # Safety
     /// `device` and `fp` must be valid.
@@ -571,7 +573,7 @@ impl SlabArena {
         fp: &ash::DeviceFnV1_0,
         size: u64,
         memory_type_bits: u32,
-    ) -> Result<vk::DeviceMemory, vk::Result> {
+    ) -> Result<(vk::DeviceMemory, bool), vk::Result> {
         let mem_type = if memory_type_bits & (1 << self.vram_type) != 0 {
             self.vram_type
         } else {
@@ -584,10 +586,24 @@ impl SlabArena {
         // SAFETY: valid device and allocate info.
         let res = unsafe { (fp.allocate_memory)(device, &info, std::ptr::null(), &mut mem) };
         if res == vk::Result::SUCCESS {
-            Ok(mem)
-        } else {
-            Err(res)
+            return Ok((mem, true));
         }
+        if res == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+            && memory_type_bits & (1 << self.host.memory_type) != 0
+        {
+            let host_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(size)
+                .memory_type_index(self.host.memory_type);
+            let mut host_mem = vk::DeviceMemory::null();
+            // SAFETY: valid device and host allocate info.
+            let hres = unsafe {
+                (fp.allocate_memory)(device, &host_info, std::ptr::null(), &mut host_mem)
+            };
+            if hres == vk::Result::SUCCESS {
+                return Ok((host_mem, false));
+            }
+        }
+        Err(res)
     }
 
     /// Frees a pinned mip-tail memory object.

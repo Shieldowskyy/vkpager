@@ -1149,11 +1149,17 @@ impl SparseEngine {
                             memory_type_bits,
                         )
                     } {
-                        Ok(m) => {
+                        Ok((m, in_vram)) => {
                             *mip_tail_memory = Some(m);
-                            tail_bytes = total;
-                            st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(total);
-                            st.recompute_limits();
+                            if in_vram {
+                                tail_bytes = total;
+                                st.pinned_vram_bytes = st.pinned_vram_bytes.saturating_add(total);
+                                st.recompute_limits();
+                            } else {
+                                log::info!(
+                                    "mip tail ({total} B) spilled to host RAM after VRAM OOM"
+                                );
+                            }
                         }
                         Err(e) => {
                             log::warn!("failed to allocate mip tail ({total} B): {e:?}");
@@ -2572,16 +2578,64 @@ impl SparseEngine {
                 let st = &mut *st;
                 let resources = &st.resources;
                 let g = self.submit_gate.lock();
-                st.tiering
-                    .rebalance_with_filter(budget, |id| match resources.get(&id) {
-                        Some(sr) => match sr.kind {
-                            SparseKind::Buffer { .. } => true,
-                            SparseKind::Image2D { handle, .. } => {
-                                g.is_image_migratable(handle, self.migrator.transfer_family)
+                let planned =
+                    st.tiering
+                        .rebalance_with_filter(budget, |id| match resources.get(&id) {
+                            Some(sr) => match sr.kind {
+                                SparseKind::Buffer { .. } => true,
+                                SparseKind::Image2D { handle, .. } => {
+                                    g.is_image_migratable(handle, self.migrator.transfer_family)
+                                }
+                            },
+                            None => false,
+                        });
+                if planned.is_empty() && stats.vram_used > high_pages {
+                    static LAST_STALL: Mutex<Option<Instant>> = Mutex::new(None);
+                    let now = Instant::now();
+                    let mut last = LAST_STALL.lock();
+                    if last.map_or(true, |t| now.duration_since(t) >= Duration::from_secs(10)) {
+                        *last = Some(now);
+                        drop(last);
+                        let (mut tex_p, mut storage_p, mut qfot_p) = (0u64, 0u64, 0u64);
+                        for (&id, sr) in resources {
+                            let Ok(a) = st.tiering.allocation(id) else {
+                                continue;
+                            };
+                            let vp = a
+                                .pages
+                                .iter()
+                                .filter(|p| p.pool == vkpager_core::PoolId::Vram)
+                                .count() as u64;
+                            if vp == 0 {
+                                continue;
                             }
-                        },
-                        None => false,
-                    })
+                            if let SparseKind::Image2D {
+                                handle, is_storage, ..
+                            } = sr.kind
+                            {
+                                if !g.is_image_migratable(handle, self.migrator.transfer_family) {
+                                    qfot_p += vp;
+                                } else if is_storage {
+                                    storage_p += vp;
+                                } else {
+                                    tex_p += vp;
+                                }
+                            }
+                        }
+                        let host_free = stats.host_limit.saturating_sub(stats.host_used);
+                        log::info!(
+                            "sparse eviction stalled ({}/{} MiB > high {} MiB): tex={} MiB, storage={} MiB, qfot_blocked={} MiB, host_free={} MiB",
+                            stats.vram_used.saturating_mul(PAGE_SIZE) >> 20,
+                            stats.vram_limit.saturating_mul(PAGE_SIZE) >> 20,
+                            high_pages.saturating_mul(PAGE_SIZE) >> 20,
+                            tex_p.saturating_mul(PAGE_SIZE) >> 20,
+                            storage_p.saturating_mul(PAGE_SIZE) >> 20,
+                            qfot_p.saturating_mul(PAGE_SIZE) >> 20,
+                            host_free.saturating_mul(PAGE_SIZE) >> 20,
+                        );
+                    }
+                }
+                planned
             } else {
                 Vec::new()
             }
