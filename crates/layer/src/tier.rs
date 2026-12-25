@@ -819,6 +819,8 @@ mod tests {
             migrate_mbps: 2048,
             report_vram: crate::config::ReportVram::Off,
             hud: crate::config::HudMode::Off,
+            hud_alpha: 1.0,
+            hud_toggle: None,
             trace_path: None,
         }
     }

@@ -6,6 +6,7 @@
 //! dependencies, fail-open on unsupported swapchains or queues).
 
 pub mod font;
+pub mod hotkey;
 pub mod layout;
 pub mod shader;
 
@@ -20,6 +21,7 @@ use parking_lot::Mutex;
 use crate::config::HudMode;
 use crate::ffi;
 use crate::guard::guard_opt;
+use crate::hud::hotkey::{HotkeyPoller, HudHotkey};
 use crate::hud::layout::{
     build_hud_quads, BadgeState, HudSnapshot, QuadInstance, MAX_HUD_QUADS, SPARK_SAMPLES,
 };
@@ -156,11 +158,14 @@ struct HudInner {
     swapchains: HashMap<u64, SwapchainHud>,
     queue_families: HashMap<u64, u32>,
     metrics: MetricsTracker,
+    visible: bool,
+    hotkey: Option<HotkeyPoller>,
 }
 
 /// Per-device HUD overlay controller.
 pub struct HudEngine {
     mode: HudMode,
+    alpha: f32,
     physical_device: vk::PhysicalDevice,
     device: vk::Device,
     fp: ash::DeviceFnV1_0,
@@ -210,8 +215,11 @@ fn find_host_vbo_type(props: &vk::PhysicalDeviceMemoryProperties, type_bits: u32
 impl HudEngine {
     /// Initializes the HUD overlay controller when `mode` is enabled and the
     /// device exposes a graphics queue family and host-visible vertex memory.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         mode: HudMode,
+        alpha: f32,
+        toggle: Option<&HudHotkey>,
         instance: &InstanceData,
         pd: vk::PhysicalDevice,
         device: vk::Device,
@@ -256,9 +264,13 @@ impl HudEngine {
             .fp_v1_0()
             .get_physical_device_format_properties;
 
-        log::info!("in-game HUD enabled ({mode:?})");
+        let alpha = alpha.clamp(0.0, 1.0);
+        let hotkey = toggle.map(HotkeyPoller::new);
+        let toggle_desc = toggle.map_or_else(|| "off".to_owned(), ToString::to_string);
+        log::info!("in-game HUD enabled ({mode:?}, alpha={alpha:.2}, toggle={toggle_desc})");
         Some(Self {
             mode,
+            alpha,
             physical_device: pd,
             device,
             fp,
@@ -270,6 +282,8 @@ impl HudEngine {
                 swapchains: HashMap::new(),
                 queue_families: HashMap::new(),
                 metrics: MetricsTracker::new(Instant::now()),
+                visible: true,
+                hotkey,
             }),
         })
     }
@@ -481,6 +495,18 @@ impl HudEngine {
             return None;
         }
         let mut guard = self.inner.lock();
+        if let Some(hk) = guard.hotkey.as_mut() {
+            if hk.poll_toggle(Instant::now()) {
+                guard.visible = !guard.visible;
+                log::info!(
+                    "in-game HUD {}",
+                    if guard.visible { "shown" } else { "hidden" }
+                );
+            }
+        }
+        if !guard.visible || self.alpha <= 0.0 {
+            return None;
+        }
         let family = guard
             .queue_families
             .get(&vk::Handle::as_raw(queue))
@@ -515,6 +541,7 @@ impl HudEngine {
             sc.extent.width,
             sc.extent.height,
             sc.is_srgb,
+            self.alpha,
             &snap,
         );
         if quads.is_empty() {

@@ -2,6 +2,8 @@
 
 use std::sync::OnceLock;
 
+use crate::hud::hotkey::HudHotkey;
+
 /// Operating mode selected by `VKPAGER_MODE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -108,6 +110,10 @@ pub struct LayerConfig {
     pub report_vram: ReportVram,
     /// In-game Vulkan overlay configuration (`VKPAGER_HUD`).
     pub hud: HudMode,
+    /// In-game overlay opacity multiplier in `[0.0, 1.0]` (`VKPAGER_HUD_ALPHA`, default `1.0`).
+    pub hud_alpha: f32,
+    /// Keyboard shortcut to toggle HUD visibility (`VKPAGER_HUD_TOGGLE`, default `Shift_R+F11`).
+    pub hud_toggle: Option<HudHotkey>,
     /// File that receives the per-submit access trace (`VKPAGER_TRACE`).
     pub trace_path: Option<String>,
 }
@@ -130,6 +136,8 @@ impl Default for LayerConfig {
             migrate_mbps: 2048,
             report_vram: ReportVram::Off,
             hud: HudMode::Off,
+            hud_alpha: 1.0,
+            hud_toggle: Some(HudHotkey::default()),
             trace_path: None,
         }
     }
@@ -194,6 +202,36 @@ fn parse_hud(raw: Option<String>, disabled: bool) -> HudMode {
             log::warn!("ignoring invalid VKPAGER_HUD={raw:?}; using off");
             HudMode::Off
         }
+    }
+}
+
+fn parse_hud_alpha(value: Option<String>, default: f32) -> f32 {
+    let Some(raw) = value else { return default };
+    match raw.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && (0.0..=1.0).contains(&v) => v,
+        _ => {
+            log::warn!("ignoring invalid VKPAGER_HUD_ALPHA={raw:?}; using {default}");
+            default
+        }
+    }
+}
+
+fn parse_hud_toggle(value: Option<String>, default: Option<HudHotkey>) -> Option<HudHotkey> {
+    let Some(raw) = value else { return default };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed == "0"
+    {
+        return None;
+    }
+    if let Some(hotkey) = HudHotkey::parse(trimmed) {
+        Some(hotkey)
+    } else {
+        log::warn!("ignoring invalid VKPAGER_HUD_TOGGLE={raw:?}; using default");
+        default
     }
 }
 
@@ -332,6 +370,8 @@ impl LayerConfig {
             migrate_mbps,
             report_vram,
             hud: parse_hud(get("VKPAGER_HUD"), disabled),
+            hud_alpha: parse_hud_alpha(get("VKPAGER_HUD_ALPHA"), d.hud_alpha),
+            hud_toggle: parse_hud_toggle(get("VKPAGER_HUD_TOGGLE"), d.hud_toggle),
             trace_path: get("VKPAGER_TRACE").filter(|p| !p.is_empty()),
         }
     }
@@ -377,6 +417,8 @@ mod tests {
             ("VKPAGER_MIGRATE_MBPS", "4096"),
             ("VKPAGER_REPORT_VRAM_MB", "16384"),
             ("VKPAGER_HUD", "compact-tl"),
+            ("VKPAGER_HUD_ALPHA", "0.65"),
+            ("VKPAGER_HUD_TOGGLE", "Ctrl+Shift+H"),
         ]);
         assert!(!c.disabled);
         assert_eq!(c.mode, Mode::Sparse);
@@ -395,6 +437,8 @@ mod tests {
         assert_eq!(c.report_vram, ReportVram::FixedMb(16384));
         assert_eq!(c.hud, HudMode::Compact(HudCorner::TopLeft));
         assert!(c.hud.is_enabled());
+        assert!((c.hud_alpha - 0.65).abs() < 1e-6);
+        assert_eq!(c.hud_toggle, HudHotkey::parse("Ctrl+Shift+H"));
     }
 
     #[test]
@@ -410,8 +454,13 @@ mod tests {
             ("VKPAGER_WATCHDOG_MS", "1"),
             ("VKPAGER_MIGRATE_MBPS", "nope"),
             ("VKPAGER_REPORT_VRAM_MB", "bogus"),
+            ("VKPAGER_HUD_ALPHA", "1.5"),
+            ("VKPAGER_HUD_TOGGLE", "NotAValidKey"),
         ]);
         assert_eq!(c, LayerConfig::default());
+        let disabled_toggle = cfg(&[("VKPAGER_HUD_TOGGLE", "off"), ("VKPAGER_HUD_ALPHA", "0")]);
+        assert_eq!(disabled_toggle.hud_toggle, None);
+        assert_eq!(disabled_toggle.hud_alpha, 0.0);
     }
 
     #[test]

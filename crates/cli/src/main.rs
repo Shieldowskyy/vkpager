@@ -26,6 +26,8 @@ struct Options {
     host_fraction: Option<String>,
     migrate_mbps: Option<String>,
     hud: Option<String>,
+    hud_alpha: Option<String>,
+    hud_toggle: Option<String>,
     log: Option<String>,
     quiet: bool,
     layer_lib: Option<PathBuf>,
@@ -58,6 +60,9 @@ Options:
   --migrate-mbps <MB/s>      Steady-state migration bandwidth cap (0 = unlimited)
   --hud [top-right|top-left|bottom-right|bottom-left|compact|off]
                              Show live in-game VRAM/RAM overlay (default: top-right)
+  --hud-alpha <0.0..1.0>     Overlay opacity multiplier (default: 1.0)
+  --hud-toggle <KEY[+KEY...]|off>
+                             Shortcut to toggle the overlay (default: Shift_R+F11)
   --log <off|error|warn|info|debug|trace>
                              Layer console log verbosity (default: info)
   -q, --quiet                Suppress launcher banner and default layer log to warn
@@ -193,6 +198,12 @@ fn parse_args(args: &[String]) -> Result<Action, String> {
                 } else {
                     opts.hud = Some("top-right".to_owned());
                 }
+            }
+            "--hud-alpha" => {
+                opts.hud_alpha = Some(take_value(flag, inline, &mut iter)?);
+            }
+            "--hud-toggle" => {
+                opts.hud_toggle = Some(take_value(flag, inline, &mut iter)?);
             }
             "--log" => opts.log = Some(take_value(flag, inline, &mut iter)?),
             "--layer-lib" => {
@@ -462,6 +473,12 @@ fn run(opts: Options) -> Result<ExitCode, String> {
     if let Some(v) = &opts.hud {
         cmd.env("VKPAGER_HUD", v);
     }
+    if let Some(v) = &opts.hud_alpha {
+        cmd.env("VKPAGER_HUD_ALPHA", v);
+    }
+    if let Some(v) = &opts.hud_toggle {
+        cmd.env("VKPAGER_HUD_TOGGLE", v);
+    }
 
     // Expose manifest and library directories inside Steam Linux Runtime / Proton sandboxes.
     let in_steam_container = env::var_os("STEAM_COMPAT_DATA_PATH").is_some()
@@ -583,10 +600,21 @@ mod tests {
         assert_eq!(hud_bare.command, s(&["./game"]));
 
         // `--hud compact` consumes the HUD keyword and leaves `./game` intact.
-        let Action::Run(hud_kw) = parse_args(&s(&["--hud", "compact", "./game"])).unwrap() else {
+        let Action::Run(hud_kw) = parse_args(&s(&[
+            "--hud",
+            "compact",
+            "--hud-alpha",
+            "0.6",
+            "--hud-toggle",
+            "F10",
+            "./game",
+        ]))
+        .unwrap() else {
             panic!("expected Run");
         };
         assert_eq!(hud_kw.hud.as_deref(), Some("compact"));
+        assert_eq!(hud_kw.hud_alpha.as_deref(), Some("0.6"));
+        assert_eq!(hud_kw.hud_toggle.as_deref(), Some("F10"));
         assert_eq!(hud_kw.command, s(&["./game"]));
     }
 

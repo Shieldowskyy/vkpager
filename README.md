@@ -209,6 +209,8 @@ vkpager [OPTIONS] [--] <COMMAND> [ARGS...]
 | `--vram-limit-mb <MB>` | unset | Hard cap on `vkpager`'s virtual VRAM pool in MiB (useful for deterministic overcommit testing without exhausting physical VRAM). |
 | `--migrate-mbps <MB/s>` | `2048` | Steady-state background migration bandwidth limit in MiB/s (`0` = unlimited; emergency evictions above the high watermark bypass pacing). |
 | `--hud [POS]` | `off` (`top-right` when passed bare) | Live in-game Vulkan swapchain overlay: `top-right` (default, coexists with MangoHud), `top-left`, `bottom-right`, `bottom-left`, `compact` (or `compact-tl`/`compact-br`/`compact-bl`), `off`. |
+| `--hud-alpha <0.0..1.0>` | `1.0` | In-game HUD opacity multiplier (`0.0` = transparent, `1.0` = default). |
+| `--hud-toggle <KEY[+KEY...]\|off>` | `Shift_R+F11` | Hotkey to toggle the in-game HUD on/off (`off`/`none` disables toggling). |
 | `--log <off\|error\|warn\|info\|debug\|trace>` | `info` | Console (`stderr`) log verbosity. |
 | `-q`, `--quiet` | off | Suppresses the `[vkpager] launching ...` banner and defaults `--log` to `warn`. |
 | `--layer-lib <PATH>` | auto | Explicit path to `libvkpager_layer.so` (also overridable via `VKPAGER_LAYER_LIB`). |

@@ -160,6 +160,8 @@ unsafe fn try_create(
         let hud = if cfg.hud.is_enabled() && crate::memory::is_app_allowed(cfg, &instance) {
             crate::hud::HudEngine::new(
                 cfg.hud,
+                cfg.hud_alpha,
+                cfg.hud_toggle.as_ref(),
                 &instance,
                 physical_device,
                 handle,

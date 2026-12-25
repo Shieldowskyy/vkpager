@@ -92,8 +92,8 @@ fn srgb_channel_to_linear(u: u8) -> f32 {
     }
 }
 
-fn encode_rgba(rgba: [u8; 4], is_srgb_target: bool) -> [f32; 4] {
-    let a = f32::from(rgba[3]) / 255.0;
+fn encode_rgba(rgba: [u8; 4], is_srgb_target: bool, alpha_scale: f32) -> [f32; 4] {
+    let a = (f32::from(rgba[3]) / 255.0) * alpha_scale;
     if is_srgb_target {
         [
             srgb_channel_to_linear(rgba[0]),
@@ -115,15 +115,17 @@ struct Canvas {
     inv_w: f32,
     inv_h: f32,
     srgb: bool,
+    alpha: f32,
     out: Vec<QuadInstance>,
 }
 
 impl Canvas {
-    fn new(width: u32, height: u32, is_srgb_target: bool) -> Self {
+    fn new(width: u32, height: u32, is_srgb_target: bool, alpha: f32) -> Self {
         Self {
             inv_w: 2.0 / (width.max(1) as f32),
             inv_h: 2.0 / (height.max(1) as f32),
             srgb: is_srgb_target,
+            alpha: alpha.clamp(0.0, 1.0),
             out: Vec::with_capacity(2048),
         }
     }
@@ -139,7 +141,7 @@ impl Canvas {
                 w * self.inv_w,
                 h * self.inv_h,
             ],
-            color: encode_rgba(rgba, self.srgb),
+            color: encode_rgba(rgba, self.srgb, self.alpha),
         });
     }
 
@@ -258,19 +260,27 @@ fn corner_origin(
     (x.floor(), y.floor())
 }
 
-/// Builds all NDC rectangle instances for the given HUD mode, target size, and metrics.
+/// Builds all NDC rectangle instances for the given HUD mode, target size,
+/// opacity multiplier (`0.0..=1.0`), and metrics.
 #[must_use]
 pub fn build_hud_quads(
     mode: HudMode,
     width: u32,
     height: u32,
     is_srgb_target: bool,
+    alpha: f32,
     snap: &HudSnapshot,
 ) -> Vec<QuadInstance> {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.0 {
+        return Vec::new();
+    }
     match mode {
         HudMode::Off => Vec::new(),
-        HudMode::Compact(corner) => build_compact(corner, width, height, is_srgb_target, snap),
-        HudMode::Full(corner) => build_full(corner, width, height, is_srgb_target, snap),
+        HudMode::Compact(corner) => {
+            build_compact(corner, width, height, is_srgb_target, alpha, snap)
+        }
+        HudMode::Full(corner) => build_full(corner, width, height, is_srgb_target, alpha, snap),
     }
 }
 
@@ -279,6 +289,7 @@ fn build_compact(
     width: u32,
     height: u32,
     is_srgb_target: bool,
+    alpha: f32,
     snap: &HudSnapshot,
 ) -> Vec<QuadInstance> {
     let s = choose_scale(height);
@@ -314,7 +325,7 @@ fn build_compact(
         12.0 * s,
     );
 
-    let mut c = Canvas::new(width, height, is_srgb_target);
+    let mut c = Canvas::new(width, height, is_srgb_target, alpha);
     c.rounded_rect(x0, y0, card_w, card_h, 4.0 * s, [14, 17, 23, 224]);
     c.rect(
         x0,
@@ -338,6 +349,7 @@ fn build_full(
     width: u32,
     height: u32,
     is_srgb_target: bool,
+    alpha: f32,
     snap: &HudSnapshot,
 ) -> Vec<QuadInstance> {
     let s = choose_scale(height);
@@ -373,7 +385,7 @@ fn build_full(
         card_h,
         12.0 * s,
     );
-    let mut c = Canvas::new(width, height, is_srgb_target);
+    let mut c = Canvas::new(width, height, is_srgb_target, alpha);
 
     // Card background + subtle top/bottom border + left accent bar.
     c.rounded_rect(
@@ -598,14 +610,14 @@ mod tests {
     #[test]
     fn builds_in_bounds_ndc_quads_for_full_and_compact_modes() {
         let snap = sample_snap();
-        assert!(build_hud_quads(HudMode::Off, 1920, 1080, true, &snap).is_empty());
+        assert!(build_hud_quads(HudMode::Off, 1920, 1080, true, 1.0, &snap).is_empty());
 
         for mode in [
             HudMode::Full(HudCorner::TopRight),
             HudMode::Full(HudCorner::BottomLeft),
             HudMode::Compact(HudCorner::TopLeft),
         ] {
-            let quads = build_hud_quads(mode, 1920, 1080, true, &snap);
+            let quads = build_hud_quads(mode, 1920, 1080, true, 1.0, &snap);
             assert!(!quads.is_empty() && quads.len() <= MAX_HUD_QUADS);
             for q in &quads {
                 assert!(q.rect[0] >= -1.01 && q.rect[0] + q.rect[2] <= 1.01);
@@ -626,6 +638,7 @@ mod tests {
             1280,
             720,
             true,
+            1.0,
             &snap,
         );
         let unorm_q = build_hud_quads(
@@ -633,11 +646,46 @@ mod tests {
             1280,
             720,
             false,
+            1.0,
             &snap,
         );
         assert_eq!(srgb_q.len(), unorm_q.len());
         // Mid-tone RGB values are darker in linear space than raw sRGB space.
         assert!(srgb_q[0].color[2] < unorm_q[0].color[2]);
         assert!((srgb_q[0].color[3] - unorm_q[0].color[3]).abs() < 1e-5);
+    }
+
+    #[test]
+    fn alpha_scales_quad_opacity_and_hides_at_zero() {
+        let snap = sample_snap();
+        let full = build_hud_quads(
+            HudMode::Full(HudCorner::TopRight),
+            1920,
+            1080,
+            true,
+            1.0,
+            &snap,
+        );
+        let half = build_hud_quads(
+            HudMode::Full(HudCorner::TopRight),
+            1920,
+            1080,
+            true,
+            0.5,
+            &snap,
+        );
+        let zero = build_hud_quads(
+            HudMode::Full(HudCorner::TopRight),
+            1920,
+            1080,
+            true,
+            0.0,
+            &snap,
+        );
+        assert_eq!(full.len(), half.len());
+        for (a, b) in full.iter().zip(half.iter()) {
+            assert!((b.color[3] - a.color[3] * 0.5).abs() < 1e-5);
+        }
+        assert!(zero.is_empty());
     }
 }
