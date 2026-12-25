@@ -549,11 +549,11 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "vkpager"
-version = "0.1.15"
+version = "0.1.16"
 
 [[package]]
 name = "vkpager-core"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "criterion",
  "proptest",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "vkpager-layer"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "ash",
  "libc",
@@ -574,7 +574,7 @@ dependencies = [
 
 [[package]]
 name = "vkpager-testapp"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "ash",
  "thiserror",
@@ -616,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.15"
+version = "0.1.16"
 dependencies = [
  "vkpager-core",
 ]
