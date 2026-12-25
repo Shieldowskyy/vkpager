@@ -1,5 +1,5 @@
 Name:           vkpager
-Version:        0.1.14
+Version:        0.1.15
 Release:        1%{?dist}
 Summary:        Implicit Vulkan layer that tiers VRAM to pinned host RAM
 License:        MIT OR Apache-2.0
