@@ -202,16 +202,31 @@ impl Tiering {
         };
         let mut moves = Vec::new();
         let vram_free = self.vram.free();
+        let vram_over = self.vram.used().saturating_sub(self.vram.limit());
         if class.is_pinned() {
+            let need_evict = vram_over.saturating_add(need.saturating_sub(vram_free));
             let movable = self.host.free().min(self.evictable_vram_pages(&can_evict));
-            if vram_free + movable < need {
+            if movable < need_evict {
                 return Err(oom);
             }
         } else if vram_free + self.host.free() < need {
             return Err(oom);
         }
         if vram_free < need {
-            self.evict_pages(need - vram_free, &mut moves, &can_evict, false);
+            if class.is_pinned() {
+                self.evict_pages(
+                    vram_over.saturating_add(need - vram_free),
+                    &mut moves,
+                    &can_evict,
+                    false,
+                );
+            } else if vram_over == 0 {
+                self.evict_pages(need - vram_free, &mut moves, &can_evict, false);
+            }
+            // When VRAM is already over-budget (`vram_over > 0`), do not evict
+            // non-pinned pages here: eviction would consume `host.free()` without
+            // bringing `vram.used` below `vram.limit`, starving `take_pages`.
+            // Spill the new non-pinned allocation directly to host instead.
         }
         let pages = self.take_pages(count, class.is_pinned()).ok_or(oom)?;
         let id = self.table.insert(Allocation {

@@ -701,6 +701,11 @@ impl Tier {
         self.state.lock().host.try_reserve(size)
     }
 
+    /// Reserves host spill budget unconditionally (last resort after real VRAM OOM).
+    pub fn force_host(&self, size: u64) {
+        self.state.lock().host.force_reserve(size);
+    }
+
     /// Returns host spill budget after a failed allocation.
     pub fn host_release(&self, size: u64) {
         self.state.lock().host.release(size);

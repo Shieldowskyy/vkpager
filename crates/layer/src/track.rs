@@ -384,12 +384,18 @@ pub unsafe extern "system" fn create_buffer(
     guard((), || {
         if res == OK {
             unsafe {
+                let raw_buf = (*out).as_raw();
+                let usage = (*info).usage;
+                if sparse_res.is_none() {
+                    if let Some(s) = d.sparse.as_ref() {
+                        s.note_non_sparse_buffer(raw_buf, usage);
+                    }
+                }
                 let pinned = chain_has(
                     (*info).p_next,
                     &[vk::StructureType::EXTERNAL_MEMORY_BUFFER_CREATE_INFO],
                 );
-                t.tracker
-                    .create_buffer((*out).as_raw(), (*info).usage.as_raw(), pinned);
+                t.tracker.create_buffer(raw_buf, usage.as_raw(), pinned);
             }
         }
     });

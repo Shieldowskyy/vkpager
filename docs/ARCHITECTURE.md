@@ -112,12 +112,16 @@ In `VKPAGER_MODE=sparse`, `crates/layer/src/sparse/` layers asynchronous
   the migrator's transfer family). Mints synthetic virtual `VkDeviceMemory`
   handles (`0xFE56_4B50_...`) for pure `DEVICE_LOCAL` allocations. Non-aliasing
   non-sparse resources sharing a sub-allocator `vmem` get a refcounted
-  `SubBacking` (freed once its last owning resource is destroyed) so large
-  VMA/DXVK chunks are never double-allocated, while contained D3D12 placed
-  sub-buffers share that `SubBacking` at exact relative offsets and overlapping,
-  full-span, `VK_IMAGE_CREATE_ALIAS_BIT`, or application `vkQueueBindSparse`
-  resources materialize a shared full-size `real_backing` with `memoryTypeBits`
-  validation.
+  `SubBacking` (freed immediately on destroy for plain handles, or deferred
+  until `app_timeline >= app_serial` for `DEVICE_ADDRESS` handles so in-flight
+  RT/BDA GPU reads complete safely) so large VMA/DXVK chunks are never
+  double-allocated, while contained D3D12 placed sub-buffers share that
+  `SubBacking` at exact relative offsets and overlapping, full-span,
+  `VK_IMAGE_CREATE_ALIAS_BIT`, or application `vkQueueBindSparse` resources
+  materialize a shared full-size `real_backing` with `memoryTypeBits`
+  validation. Ray Tracing acceleration-structure storage and SBT buffers stay
+  pinned in physical VRAM, and `DEVICE_ADDRESS` spills never use
+  `VK_EXT_external_memory_host` imports.
 - `migrate.rs`: coordinates two timeline semaphores (`app_timeline` and
   `mig_timeline`) with strict lock order (`gpu_serial` -> `state` ->
   `submit_gate`; never waits under `state`). `wrap_queue_submit(2)` injects
@@ -159,7 +163,12 @@ pages 2D/3D images sparsely and spills non-sparse buffers to `memoryTypes[3]`.
   When VRAM slab footprint stays above target due to fragmentation,
   `Tiering::compact_vram` packs upper-slab pages down into lower free holes.
   Empty GPU-idle upper VRAM slabs and excess empty host slabs are freed back to
-  the driver unconditionally on worker ticks.
+  the driver unconditionally on worker ticks. On real
+  `VK_ERROR_OUT_OF_DEVICE_MEMORY`, `emergency_reclaim_vram` synchronously
+  drains deferred `SubBacking`s, evicts and compacts sparse VRAM slabs, waits
+  for `mig_timeline`, and reclaims empty 16 MiB slabs before retrying VRAM (or
+  spilling via `Tier::force_host`), while initial sparse binds fall back
+  directly to host RAM without failing on soft caps.
 - **App filter & kill switch (`safety.rs`)**: `VKPAGER_DISABLE=1|true`,
   `VKPAGER_DENY_APPS`, `VKPAGER_ALLOW_APPS`, and a built-in compositor deny
   list match executable basename, `argv[0]` (including Wine/Proton `\` paths),

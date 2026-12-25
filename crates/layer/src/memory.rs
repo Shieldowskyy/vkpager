@@ -551,9 +551,18 @@ pub unsafe extern "system" fn allocate_memory(
         }
     }
     // SAFETY: `info` is valid for the call.
-    let result =
-        guard_opt(|| unsafe { tiered_allocate(device, &data.fp, tier, &*info, &forward, out) })
-            .unwrap_or_else(|| forward(info));
+    let result = guard_opt(|| unsafe {
+        tiered_allocate(
+            device,
+            &data.fp,
+            tier,
+            data.sparse.as_deref(),
+            &*info,
+            &forward,
+            out,
+        )
+    })
+    .unwrap_or_else(|| forward(info));
     if result == vk::Result::SUCCESS {
         if let Some(track) = data.track.as_ref() {
             // SAFETY: success means `*out` holds the new handle; `info` is valid.
@@ -616,6 +625,7 @@ unsafe fn tiered_allocate(
     device: vk::Device,
     fp: &ash::DeviceFnV1_0,
     tier: &Tier,
+    sparse: Option<&crate::sparse::SparseEngine>,
     info: &vk::MemoryAllocateInfo<'_>,
     forward: Forward<'_>,
     out: *mut vk::DeviceMemory,
@@ -626,18 +636,24 @@ unsafe fn tiered_allocate(
     match tier.admit(memory_type, size, redirectable) {
         Admission::Untracked => forward(info),
         Admission::Vram(heap) => {
-            let result = forward(info);
+            let mut result = forward(info);
+            if result == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                && sparse.is_some_and(|s| s.emergency_reclaim_vram(size) > 0)
+            {
+                result = forward(info);
+            }
             if result == vk::Result::SUCCESS {
                 // SAFETY: success means `*out` holds the new handle.
                 tier.commit(vk::Handle::as_raw(unsafe { *out }), size, Pool::Vram(heap));
                 return result;
             }
             tier.release_vram(heap, size);
-            // Spilling after a real failure can only help: the app would fail anyway.
+            // Spilling after a real failure can only help: the app would fail anyway,
+            // so bypass the soft host pool cap (`force_host = true`) and let the OS/driver decide.
             if result == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
                 && redirectable
                 && tier.is_spillable(memory_type)
-                && unsafe { spill(device, fp, tier, info, forward, out) }
+                && unsafe { spill(device, fp, tier, info, forward, out, true) }
             {
                 return vk::Result::SUCCESS;
             }
@@ -645,12 +661,17 @@ unsafe fn tiered_allocate(
         }
         Admission::Spill(heap) => {
             // SAFETY: as above.
-            if unsafe { spill(device, fp, tier, info, forward, out) } {
+            if unsafe { spill(device, fp, tier, info, forward, out, false) } {
                 return vk::Result::SUCCESS;
             }
             // Host pool exhausted or refused: behave exactly as without the layer.
             tier.force_vram(heap, size);
-            let result = forward(info);
+            let mut result = forward(info);
+            if result == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY
+                && sparse.is_some_and(|s| s.emergency_reclaim_vram(size) > 0)
+            {
+                result = forward(info);
+            }
             if result == vk::Result::SUCCESS {
                 // SAFETY: success means `*out` holds the new handle.
                 tier.commit(vk::Handle::as_raw(unsafe { *out }), size, Pool::Vram(heap));
@@ -671,34 +692,41 @@ unsafe fn spill(
     info: &vk::MemoryAllocateInfo<'_>,
     forward: Forward<'_>,
     out: *mut vk::DeviceMemory,
+    force_host: bool,
 ) -> bool {
     let size = info.allocation_size;
-    if !tier.host_reserve(size) {
+    if force_host {
+        tier.force_host(size);
+    } else if !tier.host_reserve(size) {
         return false;
     }
     let fb_type = tier.fallback_type();
     if let Some(imp) = tier.huge_importer() {
         // SAFETY: `info.p_next` is valid.
         let flags = unsafe { extract_alloc_flags(info.p_next) };
-        if let Some((huge_mem, chosen_type)) = unsafe {
-            imp.try_alloc(
-                device,
-                fp,
-                size,
-                u32::MAX,
-                tier.host_visible_mask(),
-                fb_type,
-                flags,
-            )
-        } {
-            // SAFETY: `out` is writable.
-            unsafe { *out = huge_mem };
-            tier.commit(vk::Handle::as_raw(huge_mem), size, Pool::Host);
-            log::info!(
-                "spilled {} MiB to 2 MiB HugePage host memory (type {chosen_type})",
-                size >> 20
-            );
-            return true;
+        // Never back `DEVICE_ADDRESS` (BDA / Ray Tracing / Lumen) allocations
+        // with `VK_EXT_external_memory_host` imported host pointers.
+        if !flags.contains(vk::MemoryAllocateFlags::DEVICE_ADDRESS) {
+            if let Some((huge_mem, chosen_type)) = unsafe {
+                imp.try_alloc(
+                    device,
+                    fp,
+                    size,
+                    u32::MAX,
+                    tier.host_visible_mask(),
+                    fb_type,
+                    flags,
+                )
+            } {
+                // SAFETY: `out` is writable.
+                unsafe { *out = huge_mem };
+                tier.commit(vk::Handle::as_raw(huge_mem), size, Pool::Host);
+                log::info!(
+                    "spilled {} MiB to 2 MiB HugePage host memory (type {chosen_type})",
+                    size >> 20
+                );
+                return true;
+            }
         }
     }
     let mut copy = *info;

@@ -433,3 +433,26 @@ fn over_budget_rebalance_and_evict_drain_bindless_protected_textures() {
         .all(|p| p.pool == PoolId::Vram));
     t2.check_invariants().unwrap();
 }
+
+#[test]
+fn allocate_over_budget_vram_spills_to_host_without_starving_itself() {
+    // Regression test: when dynamic budget shrink leaves `vram.used > vram.limit`,
+    // allocating a non-pinned texture with exact `host.free() == need` must NOT
+    // evict VRAM->Host first (which would burn `host.free()` without freeing any
+    // VRAM below `vram.limit` and fail `take_pages` with OutOfMemory).
+    let mut t = manager(20, 4);
+    let (_old, _) = t.allocate(20 * PAGE, ResourceClass::Texture).unwrap();
+    t.begin_submit(1).unwrap();
+    // Shrink VRAM limit far below `vram.used` (20 > 8), leaving 0 VRAM free and 4 Host free.
+    t.set_limits(8, 4);
+
+    let (new_tex, moves) = t.allocate(4 * PAGE, ResourceClass::Texture).unwrap();
+    assert!(moves.is_empty());
+    assert!(t
+        .allocation(new_tex)
+        .unwrap()
+        .pages
+        .iter()
+        .all(|p| p.pool == PoolId::Host));
+    t.check_invariants().unwrap();
+}
