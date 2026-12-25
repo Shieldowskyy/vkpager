@@ -337,22 +337,15 @@ pub fn is_image_eligible(
     if info.flags.intersects(disallowed_flags) {
         return false;
     }
-    // Render targets and attachments are pinned in VRAM.
+    // Render targets, attachments, and compute storage UAVs (FSR FrameGen
+    // optical flow / motion vectors / history, RT denoiser, Lumen caches) stay
+    // pinned in physical VRAM and are never paged sparsely to host RAM.
     let pinned_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
         | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
         | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT
-        | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        | vk::ImageUsageFlags::INPUT_ATTACHMENT
+        | vk::ImageUsageFlags::STORAGE;
     if info.usage.intersects(pinned_usage) {
-        return false;
-    }
-    // VKD3D-Proton sets `VK_IMAGE_CREATE_ALIAS_BIT` on D3D12 `CreatePlacedResource`
-    // textures (used heavily by UE5's texture streaming heaps). Pure read-only
-    // sampled/transfer textures cannot share GPU-written data via aliasing, so
-    // they can be paged sparsely after stripping `ALIAS`; keep `ALIAS | STORAGE`
-    // images non-sparse so RenderGraph transient UAVs continue sharing memory.
-    if info.flags.contains(vk::ImageCreateFlags::ALIAS)
-        && info.usage.contains(vk::ImageUsageFlags::STORAGE)
-    {
         return false;
     }
     let Some((bw, bh, block_bytes)) = format_block_info(info.format) else {
@@ -585,7 +578,7 @@ mod tests {
             .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE);
         assert!(!is_image_eligible(&placed_uav, 64 * 1024, true, true));
         let committed_uav = good.usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::STORAGE);
-        assert!(is_image_eligible(&committed_uav, 64 * 1024, true, true));
+        assert!(!is_image_eligible(&committed_uav, 64 * 1024, true, true));
     }
 
     #[test]

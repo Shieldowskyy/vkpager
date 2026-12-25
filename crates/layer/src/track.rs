@@ -695,11 +695,12 @@ pub unsafe extern "system" fn create_image(
                     &[vk::StructureType::EXTERNAL_MEMORY_IMAGE_CREATE_INFO],
                 ) || (*info).tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT;
                 let raw_img = (*out).as_raw();
-                t.tracker
-                    .create_image(raw_img, (*info).usage.as_raw(), pinned);
-                if (*info).flags.contains(vk::ImageCreateFlags::ALIAS) {
-                    if let Some(s) = d.sparse.as_ref() {
-                        if !s.is_sparse_image(raw_img) {
+                let usage = (*info).usage;
+                t.tracker.create_image(raw_img, usage.as_raw(), pinned);
+                if let Some(s) = d.sparse.as_ref() {
+                    if !s.is_sparse_image(raw_img) {
+                        s.note_non_sparse_image(raw_img, usage);
+                        if (*info).flags.contains(vk::ImageCreateFlags::ALIAS) {
                             s.note_aliasing_image(raw_img);
                         }
                     }

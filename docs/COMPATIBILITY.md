@@ -182,18 +182,19 @@ Wine (`wine-11.0 (Staging)`) with Proton's bundled `d3d11.dll`, `dxgi.dll`,
   exposed resources (falling back to all live sparse resources only if
   `vkGetDescriptorEXT` was never observed). Optional D3D12 flag if classic
   descriptor sets are still preferred: `VKD3D_CONFIG=no_descriptor_buffer`.
-- **D3D12 `CreatePlacedResource` (`VK_IMAGE_CREATE_ALIAS_BIT`) and UE5 / Lumen / HWRT / MegaLights:**
-  pure sampled 2D/3D textures with `VK_IMAGE_CREATE_ALIAS_BIT` are promoted to
-  sparse residency (`ALIAS` stripped), while aliased `STORAGE_IMAGE` and
-  attachment RenderGraph resources remain non-sparse and can spill to device-only
-  host RAM (`memoryTypes[0]` on NVIDIA) on OOM. `STORAGE_IMAGE` sparse caches
-  (Lumen, VSM) have higher VRAM retention than ordinary `SAMPLED` textures,
-  Ray Tracing `ACCELERATION_STRUCTURE_STORAGE` / `SHADER_BINDING_TABLE` buffers
-  remain pinned in physical VRAM (never using `VK_EXT_external_memory_host`),
-  destroyed `DEVICE_ADDRESS` sub-backings are freed only after `app_timeline`
-  completes, and real VRAM OOM triggers synchronous `emergency_reclaim_vram`
-  slab reclamation before retrying. Host buffer spills `>= 2 MiB` (without
-  `DEVICE_ADDRESS`) use 2 MiB-aligned `MADV_HUGEPAGE` regions via
+- **D3D12 `CreatePlacedResource` (`VK_IMAGE_CREATE_ALIAS_BIT`) and UE5 / Cyberpunk / HWRT / FSR FrameGen:**
+  pure sampled 2D/3D textures (including `VK_IMAGE_CREATE_ALIAS_BIT`) are
+  promoted to sparse residency (`ALIAS` stripped), while `STORAGE_IMAGE` UAVs
+  (FSR FrameGen optical flow / motion vectors / history, RT denoisers, Lumen
+  caches), `COLOR_ATTACHMENT` / `DEPTH_STENCIL_ATTACHMENT` render targets, and
+  Ray Tracing buffers (`ACCELERATION_STRUCTURE_STORAGE`,
+  `ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY`, `SHADER_BINDING_TABLE`,
+  `MICROMAP_STORAGE`) remain strictly pinned in physical VRAM (`allow_host_spill
+  = false`, never sparse, never using `VK_EXT_external_memory_host`). Destroyed
+  `DEVICE_ADDRESS` sub-backings are freed only after `app_timeline` completes,
+  and real VRAM OOM triggers synchronous `emergency_reclaim_vram` slab
+  reclamation of cold textures before retrying. Host buffer spills `>= 2 MiB`
+  (without `DEVICE_ADDRESS`) use 2 MiB-aligned `MADV_HUGEPAGE` regions via
   `VK_EXT_external_memory_host` when supported. For very large UE5 HWRT +
   MegaLights scenes that spill more than 20% of system RAM, increase the host
   pool via `VKPAGER_HOST_FRACTION=0.45`.

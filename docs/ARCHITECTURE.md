@@ -119,8 +119,11 @@ In `VKPAGER_MODE=sparse`, `crates/layer/src/sparse/` layers asynchronous
   `SubBacking` at exact relative offsets and overlapping, full-span,
   `VK_IMAGE_CREATE_ALIAS_BIT`, or application `vkQueueBindSparse` resources
   materialize a shared full-size `real_backing` with `memoryTypeBits`
-  validation. Ray Tracing acceleration-structure storage and SBT buffers stay
-  pinned in physical VRAM, and `DEVICE_ADDRESS` spills never use
+  validation. Ray Tracing buffers (`ACCELERATION_STRUCTURE_*`,
+  `SHADER_BINDING_TABLE`, `MICROMAP_STORAGE`) and per-frame images
+  (`COLOR_ATTACHMENT`, `DEPTH_STENCIL_ATTACHMENT`, `STORAGE` UAVs such as FSR
+  FrameGen optical flow and RT denoisers) stay pinned in physical VRAM (never
+  sparse, `allow_host_spill = false`), and `DEVICE_ADDRESS` spills never use
   `VK_EXT_external_memory_host` imports.
 - `migrate.rs`: coordinates two timeline semaphores (`app_timeline` and
   `mig_timeline`) with strict lock order (`gpu_serial` -> `state` ->

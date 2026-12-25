@@ -98,9 +98,12 @@ pub struct EngineState {
     pub mip_tail_bytes: HashMap<AllocId, u64>,
     /// Non-sparse images created with `VK_IMAGE_CREATE_ALIAS_BIT`.
     pub aliasing_images: HashSet<u64>,
-    /// Non-sparse Ray Tracing buffers (`ACCELERATION_STRUCTURE_STORAGE` / `SHADER_BINDING_TABLE`)
-    /// that must stay in physical VRAM and never spill to host memory.
+    /// Non-sparse Ray Tracing buffers (`ACCELERATION_STRUCTURE_*` / `SHADER_BINDING_TABLE` /
+    /// `MICROMAP_STORAGE`) that must stay in physical VRAM and never spill to host memory.
     pub rt_vram_only_buffers: HashSet<u64>,
+    /// Non-sparse per-frame images (`COLOR_ATTACHMENT` / `DEPTH_STENCIL_ATTACHMENT` /
+    /// `STORAGE`, e.g. FSR FrameGen optical flow & RT denoiser UAVs) pinned to physical VRAM.
+    pub vram_only_images: HashSet<u64>,
     /// Monotonic sequence generating unique IDs for `SubBacking` records.
     pub next_sub_backing_id: u64,
     /// `sub_id -> SubBacking` for non-sparse sub-allocations bound to a `vmem`.
@@ -348,6 +351,7 @@ impl SparseEngine {
             mip_tail_bytes: HashMap::new(),
             aliasing_images: HashSet::new(),
             rt_vram_only_buffers: HashSet::new(),
+            vram_only_images: HashSet::new(),
             next_sub_backing_id: 1,
             sub_backings: HashMap::new(),
             owner_to_sub_backing: HashMap::new(),
@@ -453,13 +457,27 @@ impl SparseEngine {
         self.state.lock().aliasing_images.insert(raw_image);
     }
 
-    /// Records non-sparse Ray Tracing buffers (`ACCELERATION_STRUCTURE_STORAGE`
-    /// or `SHADER_BINDING_TABLE`) so materialization keeps them in physical VRAM.
+    /// Records non-sparse Ray Tracing buffers (`ACCELERATION_STRUCTURE_*`,
+    /// `SHADER_BINDING_TABLE`, `MICROMAP_STORAGE`) so materialization keeps
+    /// them strictly in physical VRAM.
     pub fn note_non_sparse_buffer(&self, raw_buffer: u64, usage: vk::BufferUsageFlags) {
         const RT_VRAM_ONLY_USAGE: u32 = 0x0000_0400 // VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR
-            | 0x0010_0000; // VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+            | 0x0008_0000 // VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR
+            | 0x0010_0000 // VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR
+            | 0x0100_0000; // VK_BUFFER_USAGE_MICROMAP_STORAGE_BIT_EXT
         if (usage.as_raw() & RT_VRAM_ONLY_USAGE) != 0 {
             self.state.lock().rt_vram_only_buffers.insert(raw_buffer);
+        }
+    }
+
+    /// Records non-sparse per-frame images (`COLOR_ATTACHMENT`, `DEPTH_STENCIL_ATTACHMENT`,
+    /// or `STORAGE` UAVs used by FSR FrameGen / RT denoisers) so they stay in physical VRAM.
+    pub fn note_non_sparse_image(&self, raw_image: u64, usage: vk::ImageUsageFlags) {
+        let vram_only = vk::ImageUsageFlags::COLOR_ATTACHMENT
+            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+            | vk::ImageUsageFlags::STORAGE;
+        if usage.intersects(vram_only) {
+            self.state.lock().vram_only_images.insert(raw_image);
         }
     }
 
@@ -2019,9 +2037,13 @@ impl SparseEngine {
         is_aliasing: bool,
     ) -> Result<(vk::DeviceMemory, vk::DeviceSize), vk::Result> {
         let sub_size = req.size.max(1);
-        let (vm_size, mem_type, alloc_flags, use_real_backing, is_rt_vram_only) = {
+        let (vm_size, mem_type, alloc_flags, use_real_backing, is_vram_only) = {
             let mut st = self.state.lock();
-            let is_rt_vram_only = is_buffer && st.rt_vram_only_buffers.contains(&raw_res);
+            let is_vram_only = if is_buffer {
+                st.rt_vram_only_buffers.contains(&raw_res)
+            } else {
+                st.vram_only_images.contains(&raw_res)
+            };
             let (vm_size, mem_type, alloc_flags, force_real, real_backing, sub_ids, no_sparse) = {
                 let vm = st.vmems.get(&mem_raw).ok_or(vk::Result::ERROR_UNKNOWN)?;
                 (
@@ -2096,17 +2118,17 @@ impl SparseEngine {
             }
             let use_real = is_aliasing || force_real || overlaps_existing || covers_entire_vmem;
             let full_bytes = vm_size.max(offset.saturating_add(sub_size));
-            (full_bytes, mem_type, alloc_flags, use_real, is_rt_vram_only)
+            (full_bytes, mem_type, alloc_flags, use_real, is_vram_only)
         };
 
         // For VRAM-critical non-sparse resources (optimal images/attachments and
-        // BDA / Ray Tracing / Lumen / Nanite buffers), evict cold sparse textures
-        // from VRAM first and never proactively spill them to host RAM.
+        // BDA / Ray Tracing / FSR FrameGen / Lumen / Nanite buffers), evict cold
+        // sparse textures from VRAM first and never proactively spill them to host RAM.
         let vram_critical = !is_buffer
-            || is_rt_vram_only
+            || is_vram_only
             || alloc_flags.contains(vk::MemoryAllocateFlags::DEVICE_ADDRESS)
             || (req.memory_type_bits & (1u32 << tier.fallback_type())) == 0;
-        let allow_host_spill = !is_rt_vram_only;
+        let allow_host_spill = !is_vram_only;
         let target_bytes = if use_real_backing { vm_size } else { sub_size };
         if vram_critical {
             self.evict_for_vram_need(target_bytes);
@@ -2383,6 +2405,7 @@ impl SparseEngine {
                 st.rt_vram_only_buffers.remove(&raw);
             } else {
                 st.aliasing_images.remove(&raw);
+                st.vram_only_images.remove(&raw);
             }
             let key = (is_buffer, raw);
             let Some(sub_id) = st.owner_to_sub_backing.remove(&key) else {
