@@ -1,6 +1,6 @@
 # vkpager
 
-[![Release v0.1.16](https://img.shields.io/badge/release-v0.1.16-2ea44f?logo=github&logoColor=white)](https://github.com/Shieldowskyy/vkpager/releases)
+[![Release v0.1.17](https://img.shields.io/badge/release-v0.1.17-2ea44f?logo=github&logoColor=white)](https://github.com/Shieldowskyy/vkpager/releases)
 [![Pure Rust](https://img.shields.io/badge/language-Pure_Rust-CE422B?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Vulkan](https://img.shields.io/badge/API-Vulkan_1.1%E2%80%931.4-AC162C?logo=vulkan&logoColor=white)](https://www.vulkan.org/)
 [![NVIDIA](https://img.shields.io/badge/NVIDIA-VRAM_Offload-76B900?logo=nvidia&logoColor=white)](#why-vkpager)
@@ -26,7 +26,7 @@ host RAM, and spilling excess buffers to host memory. The layer remains
 vendor-neutral using standard Vulkan APIs and automatically acts as a safe
 no-op pass-through on integrated / unified-memory GPUs.
 
-Status: **`v0.1.16` portable Linux release** (`x86_64` & `aarch64`, static CLI
+Status: **`v0.1.17` portable Linux release** (`x86_64` & `aarch64`, static CLI
 launcher + `glibc 2.28` Vulkan layer; milestones **M0–M8** & **M10** packaging
 completed: pass-through layer, stage-1 host-memory allocation spilling `tier`,
 per-submit resource tracking and trace replay, stage-2 64 KiB sparse 2D/3D
@@ -173,6 +173,7 @@ flatpak override --user --filesystem=~/.local/bin:ro --filesystem=~/.local/lib/v
 | Prevent crashes when VRAM runs out | `$HOME/.local/bin/vkpager %command%` |
 | Show live in-game VRAM / RAM offload / PCIe HUD overlay | `$HOME/.local/bin/vkpager --hud %command%` |
 | Compact single-line HUD bar | `$HOME/.local/bin/vkpager --hud compact %command%` |
+| HUD-only overlay (no tiering/paging, pure pass-through for A/B testing) | `$HOME/.local/bin/vkpager --mode off --hud %command%` |
 | Bypass minimum-VRAM checks / unlock Ultra textures | `$HOME/.local/bin/vkpager --report-vram-mb auto %command%` |
 | Fake 16 GB VRAM specifically | `$HOME/.local/bin/vkpager --report-vram-mb 16384 %command%` |
 | Allow using more system RAM (e.g. 35% on a 32+ GB RAM PC) | `$HOME/.local/bin/vkpager --host-fraction 0.35 --report-vram-mb auto %command%` |

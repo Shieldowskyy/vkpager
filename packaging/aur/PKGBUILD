@@ -1,6 +1,6 @@
 # Maintainer: Shieldziak <https://github.com/Shieldowskyy/vkpager>
 pkgname=vkpager-bin
-pkgver=0.1.16
+pkgver=0.1.17
 pkgrel=1
 pkgdesc="Implicit Vulkan layer that tiers VRAM to pinned host RAM (NVIDIA Linux VRAM offload)"
 arch=('x86_64' 'aarch64')
