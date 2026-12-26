@@ -160,6 +160,8 @@ struct HudInner {
     metrics: MetricsTracker,
     visible: bool,
     hotkey: Option<HotkeyPoller>,
+    last_vram_poll: Option<Instant>,
+    cached_passthru_vram: (u64, u64),
 }
 
 /// Per-device HUD overlay controller.
@@ -173,6 +175,9 @@ pub struct HudEngine {
     gfx_families: Vec<u32>,
     host_vbo_type: u32,
     reported_vram_bytes: Option<u64>,
+    budget_prober: Option<crate::memory::BudgetProber>,
+    vram_heaps: Vec<(usize, u64)>,
+    phys_vram_bytes: u64,
     inner: Mutex<HudInner>,
 }
 
@@ -263,6 +268,18 @@ impl HudEngine {
             .instance
             .fp_v1_0()
             .get_physical_device_format_properties;
+        let vram_heaps: Vec<(usize, u64)> = (0..mem_props.memory_heap_count as usize)
+            .filter_map(|i| {
+                let h = mem_props.memory_heaps[i];
+                h.flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                    .then_some((i, h.size))
+            })
+            .collect();
+        let phys_vram_bytes: u64 = vram_heaps
+            .iter()
+            .fold(0u64, |acc, &(_, sz)| acc.saturating_add(sz));
+        let budget_prober = crate::memory::create_budget_prober(instance, pd);
 
         let alpha = alpha.clamp(0.0, 1.0);
         let hotkey = toggle.map(HotkeyPoller::new);
@@ -278,12 +295,17 @@ impl HudEngine {
             gfx_families,
             host_vbo_type,
             reported_vram_bytes,
+            budget_prober,
+            vram_heaps,
+            phys_vram_bytes,
             inner: Mutex::new(HudInner {
                 swapchains: HashMap::new(),
                 queue_families: HashMap::new(),
                 metrics: MetricsTracker::new(Instant::now()),
                 visible: true,
                 hotkey,
+                last_vram_poll: None,
+                cached_passthru_vram: (0, phys_vram_bytes),
             }),
         })
     }
@@ -461,7 +483,8 @@ impl HudEngine {
                     0,
                 )
             } else {
-                (BadgeState::Passthrough, 0, 0, 0, 0, 0)
+                let (vram_used, vram_lim) = self.sample_passthrough_vram(inner);
+                (BadgeState::Passthrough, vram_used, vram_lim, 0, 0, 0)
             };
 
         let (fps, frame_ms, pcie_mbps) = inner.metrics.sample_frame(Instant::now(), migrated_total);
@@ -480,6 +503,31 @@ impl HudEngine {
             history_mig_kb: inner.metrics.history_mig_kb,
             history_cursor: inner.metrics.history_cursor,
         }
+    }
+
+    /// Samples live physical GPU VRAM usage via `VK_EXT_memory_budget` (throttled
+    /// to 250 ms) when running in HUD-only pass-through mode (`--mode off --hud`).
+    fn sample_passthrough_vram(&self, inner: &mut HudInner) -> (u64, u64) {
+        let Some(prober) = &self.budget_prober else {
+            return (0, self.phys_vram_bytes);
+        };
+        let now = Instant::now();
+        let due = inner.last_vram_poll.map_or(true, |t| {
+            now.saturating_duration_since(t) >= std::time::Duration::from_millis(250)
+        });
+        if due {
+            let samples = prober.sample();
+            let mut used = 0u64;
+            for &(idx, size) in &self.vram_heaps {
+                if let Some(&(budget, usage)) = samples.get(idx) {
+                    let external = size.saturating_sub(budget);
+                    used = used.saturating_add(external.saturating_add(usage).min(size));
+                }
+            }
+            inner.cached_passthru_vram = (used.min(self.phys_vram_bytes), self.phys_vram_bytes);
+            inner.last_vram_poll = Some(now);
+        }
+        inner.cached_passthru_vram
     }
 
     unsafe fn render_before_present(

@@ -43,6 +43,7 @@ vkpager ./game --fullscreen
 vkpager --hud ./game
 vkpager --hud --hud-alpha 0.65 --hud-toggle F10 ./game
 vkpager --hud compact --report-vram-mb auto ./game
+vkpager --mode off --hud ./game   # HUD-only pass-through (FPS, frame time & live VRAM, no tiering/paging)
 vkpager --report-vram-mb 16384 --host-fraction 0.40 ./game
 ```
 
